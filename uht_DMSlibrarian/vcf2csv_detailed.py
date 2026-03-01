@@ -9,7 +9,7 @@ reference sequence for each cluster's AA translation.
 Generates two output files:
 1. Cluster-level CSV (one row per cluster):
    - name, reference_id, reference_length, consensus_protein, mutations, mutation_count,
-   - dna_mutations, dna_variant_count, synonymous_count, hamming_distance,
+   - dna_mutations, dna_variant_count, synonymous_count, hamming_distance, event_distance,
    - premature_stop, stop_position, indelsyn, consensus_dna
 
 2. Mutation-level CSV (one row per AA mutation, suffix: _mutations.csv):
@@ -176,6 +176,84 @@ def calculate_hamming_distance(seq1, seq2):
         return -1  # Different lengths
     return sum(c1 != c2 for c1, c2 in zip(seq1, seq2))
 
+
+def _variant_is_complex_indel(ref_nt: str, alt_nt: str) -> bool:
+    """Return True if a variant is not a simple SNV."""
+    return len(ref_nt) != 1 or len(alt_nt) != 1
+
+
+def _variant_is_frameshifting(ref_nt: str, alt_nt: str) -> bool:
+    """Frameshift if net coding length change is not divisible by 3."""
+    return (len(alt_nt) - len(ref_nt)) % 3 != 0
+
+
+def _protein_diff_segments(reference_protein: str, alt_protein: str):
+    """
+    Return differing protein segments as (start_aa, ref_segment, alt_segment).
+    start_aa is 1-based index of the first differing position in reference space.
+    """
+    i = 0
+    min_len = min(len(reference_protein), len(alt_protein))
+    while i < min_len and reference_protein[i] == alt_protein[i]:
+        i += 1
+
+    if i == len(reference_protein) and i == len(alt_protein):
+        return None
+
+    j = 0
+    rem_ref = len(reference_protein) - i
+    rem_alt = len(alt_protein) - i
+    while j < rem_ref and j < rem_alt:
+        if reference_protein[len(reference_protein) - 1 - j] != alt_protein[len(alt_protein) - 1 - j]:
+            break
+        j += 1
+
+    ref_seg = reference_protein[i:len(reference_protein) - j if j > 0 else len(reference_protein)]
+    alt_seg = alt_protein[i:len(alt_protein) - j if j > 0 else len(alt_protein)]
+    return (i + 1, ref_seg, alt_seg)
+
+
+
+
+def _inframe_event_points(reference_protein: str, alt_protein: str) -> int:
+    """Event-distance contribution for in-frame indel-like AA change."""
+    diff = _protein_diff_segments(reference_protein, alt_protein)
+    if diff is None:
+        return 0
+    _, ref_seg, alt_seg = diff
+    return max(len(ref_seg), len(alt_seg))
+
+def format_inframe_indel_amino_acid(reference_protein: str, alt_protein: str) -> str:
+    """
+    Format in-frame indel-like protein change using compact notation:
+      - T241TA
+      - T241GA
+      - T241del
+      - AT241del
+      - AT241delG
+    """
+    diff = _protein_diff_segments(reference_protein, alt_protein)
+    if diff is None:
+        return ''
+    start_aa, ref_seg, alt_seg = diff
+
+    # Pure insertion between residues: anchor on preceding AA (if available).
+    if len(ref_seg) == 0:
+        anchor_idx = start_aa - 1
+        if anchor_idx <= 0 or anchor_idx > len(reference_protein):
+            return f"ins{start_aa}{alt_seg}"
+        anchor_aa = reference_protein[anchor_idx - 1]
+        return f"{anchor_aa}{anchor_idx}{anchor_aa}{alt_seg}"
+
+    end_aa = start_aa + len(ref_seg) - 1
+    if len(alt_seg) == 0:
+        return f"{ref_seg}{end_aa}del"
+    if len(alt_seg) > len(ref_seg):
+        return f"{ref_seg}{end_aa}{alt_seg}"
+    if len(alt_seg) < len(ref_seg):
+        return f"{ref_seg}{end_aa}del{alt_seg}"
+    return f"{ref_seg}{end_aa}{alt_seg}"
+
 def parse_vcf_combined_streaming(vcf_file):
     """
     Parse the combined VCF file and group variants by cluster using streaming approach.
@@ -325,11 +403,16 @@ def apply_variants_to_reference(reference_seq, variants):
         if pos < 0 or pos >= len(consensus):
             continue
         
-        # Check if reference matches
-        if consensus[pos] == ref:
-            consensus[pos] = alt
+        ref_len = len(ref)
+        if ref_len == 0:
+            continue
+
+        # Check if reference segment matches expected allele
+        current_ref = ''.join(consensus[pos:pos + ref_len])
+        if current_ref == ref:
+            consensus[pos:pos + ref_len] = list(alt)
         else:
-            print(f"Warning: Reference mismatch at position {pos+1}: expected {ref}, found {consensus[pos]}")
+            print(f"Warning: Reference mismatch at position {pos+1}: expected {ref}, found {current_ref}")
     
     return ''.join(consensus)
 
@@ -415,8 +498,8 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
     with open(output_csv, 'w', newline='') as csvfile:
         fieldnames = ['name', 'reference_id', 'reference_length', 'consensus_protein',
                       'mutations', 'mutation_count', 'dna_mutations', 'dna_variant_count',
-                      'synonymous_count', 'hamming_distance', 'premature_stop', 'stop_position',
-                      'indelsyn', 'consensus_dna']
+                      'synonymous_count', 'hamming_distance', 'event_distance', 'premature_stop', 'stop_position',
+                      'indelsyn', 'indel_frameshifting', 'consensus_dna']
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()
 
@@ -446,6 +529,9 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
             mutations_aa = []
             mutations_dna = []
             synonymous_count = 0
+            event_distance = 0
+            has_indel = False
+            has_frameshifting_indel = False
 
             for variant in variants:
                 pos_dna = variant['pos']
@@ -453,7 +539,27 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
                 alt_nt = variant['alt']
                 pos_aa = get_amino_acid_position(pos_dna)
 
+                is_indel = _variant_is_complex_indel(ref_nt, alt_nt)
+
                 # Record DNA mutation
+                if is_indel:
+                    has_indel = True
+                    is_frameshift = _variant_is_frameshifting(ref_nt, alt_nt)
+                    if is_frameshift:
+                        has_frameshifting_indel = True
+                    mutations_dna.append(f"{pos_dna}:{ref_nt}>{alt_nt}")
+                    # For in-frame indels, generate compact protein-level notation.
+                    if not is_frameshift:
+                        alt_single_dna = apply_variants_to_reference(reference_seq, [variant])
+                        alt_single_protein = translate_dna_to_protein(alt_single_dna)
+                        aa_label = format_inframe_indel_amino_acid(reference_protein, alt_single_protein)
+                        mutations_aa.append(aa_label if aa_label else f"indel_{pos_aa}")
+                        event_distance += _inframe_event_points(reference_protein, alt_single_protein)
+                    else:
+                        # Do not use in-frame indel notation for frameshifts.
+                        mutations_aa.append(f"frameshift_{pos_aa}")
+                        event_distance += 1
+                    continue
                 mutations_dna.append(f"{ref_nt}{pos_dna}{alt_nt}")
 
                 # Get the amino acid at this position in reference
@@ -465,6 +571,7 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
                 if ref_aa != alt_aa:
                     mutation_str = format_mutation_amino_acid(ref_aa, pos_aa, alt_aa)
                     mutations_aa.append(mutation_str)
+                    event_distance += 1
                 else:
                     # DNA change but same AA = synonymous
                     synonymous_count += 1
@@ -473,6 +580,10 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
             hamming_dist = calculate_hamming_distance(reference_protein, consensus_protein)
             premature_stop = "yes" if has_premature_stop(consensus_protein) else "no"
             indelsyn = "yes" if has_indels(consensus_dna, str(reference_seq)) else "no"
+            if has_indel:
+                indel_frameshifting = "yes" if has_frameshifting_indel else "no"
+            else:
+                indel_frameshifting = "no_indel"
 
             # Detect premature stop position
             stop_pos = consensus_protein.find('*')
@@ -493,9 +604,11 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
                 'dna_variant_count': len(mutations_dna),
                 'synonymous_count': synonymous_count,
                 'hamming_distance': hamming_dist,
+                'event_distance': event_distance,
                 'premature_stop': premature_stop,
                 'stop_position': stop_position,
                 'indelsyn': indelsyn,
+                'indel_frameshifting': indel_frameshifting,
                 'consensus_dna': consensus_dna
             })
 
@@ -618,7 +731,7 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
             'aa_position', 'ref_aa', 'alt_aa', 'mutation',
             'dna_position', 'ref_nt', 'alt_nt', 'dna_mutation',
             'codon_position', 'ref_codon', 'alt_codon',
-            'mutation_type', 'is_synonymous'
+            'mutation_type', 'is_synonymous', 'indel_frameshifting'
         ]
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()
@@ -650,7 +763,8 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                     'ref_codon': '',
                     'alt_codon': '',
                     'mutation_type': 'WT',
-                    'is_synonymous': ''
+                    'is_synonymous': '',
+                    'indel_frameshifting': 'no_indel'
                 })
                 continue
 
@@ -666,6 +780,42 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                 ref_nt = variant['ref']
                 alt_nt = variant['alt']
                 pos_aa = get_amino_acid_position(pos_dna)
+
+                is_indel = _variant_is_complex_indel(ref_nt, alt_nt)
+                if is_indel:
+                    is_frameshift = _variant_is_frameshifting(ref_nt, alt_nt)
+                    if is_frameshift:
+                        mutation_str = f"frameshift_{pos_aa}"
+                        mut_type = 'indel_frameshift'
+                        indel_flag = 'yes'
+                    else:
+                        alt_single_dna = apply_variants_to_reference(reference_seq, [variant])
+                        alt_single_protein = translate_dna_to_protein(alt_single_dna)
+                        aa_label = format_inframe_indel_amino_acid(reference_protein, alt_single_protein)
+                        mutation_str = aa_label if aa_label else f"indel_{pos_aa}"
+                        mut_type = 'indel_inframe'
+                        indel_flag = 'no'
+                    writer.writerow({
+                        'cluster_name': cluster_name,
+                        'reference_id': cluster_ref_id,
+                        'reference_length': len(reference_protein),
+                        'aa_position': pos_aa,
+                        'ref_aa': '',
+                        'alt_aa': '',
+                        'mutation': mutation_str,
+                        'dna_position': pos_dna,
+                        'ref_nt': ref_nt,
+                        'alt_nt': alt_nt,
+                        'dna_mutation': f"{pos_dna}:{ref_nt}>{alt_nt}",
+                        'codon_position': '',
+                        'ref_codon': '',
+                        'alt_codon': '',
+                        'mutation_type': mut_type,
+                        'is_synonymous': 'no',
+                        'indel_frameshifting': indel_flag
+                    })
+                    total_mutations += 1
+                    continue
 
                 # Get amino acids
                 ref_aa = reference_protein[pos_aa - 1] if pos_aa <= len(reference_protein) else 'X'
@@ -711,7 +861,8 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                     'ref_codon': ref_codon,
                     'alt_codon': alt_codon,
                     'mutation_type': mutation_type,
-                    'is_synonymous': 'yes' if is_synonymous else 'no'
+                    'is_synonymous': 'yes' if is_synonymous else 'no',
+                    'indel_frameshifting': 'no_indel'
                 })
                 total_mutations += 1
 

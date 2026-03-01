@@ -390,6 +390,7 @@ def run_variant_calling(args, ref_manager=None):
     combined_vcf = args.combined_vcf
     max_workers = args.max_workers
     memory_monitor = getattr(args, 'memory_monitor', False)
+    include_indels = getattr(args, 'include_indels', False)
 
     # Import memory monitoring functions
     from .simple_consensus_pipeline import (
@@ -412,6 +413,7 @@ def run_variant_calling(args, ref_manager=None):
 
     print(f"Starting SENSITIVE variant calling pipeline...")
     print(f"This will call ALL variants, including single mismatches!")
+    print(f"Include indels: {'yes' if include_indels else 'no'}")
     print(f"Consensus directory: {consensus_dir}")
 
     # Use ReferenceManager if provided, otherwise use file path
@@ -561,7 +563,7 @@ def run_variant_calling(args, ref_manager=None):
             futures = {
                 executor.submit(
                     sensitive_variant_pipeline.process_consensus_file_sensitive,
-                    cf, reference_for_calling, output_dir
+                    cf, reference_for_calling, output_dir, include_indels
                 ): cf
                 for cf in batch_files
             }
@@ -726,6 +728,7 @@ def write_pipeline_report(args, pipeline_stats, start_time, end_time, report_fil
         f.write(f"Size threshold: {args.size_thresh}\n")
         f.write(f"Max reads per consensus: {args.max_reads}\n")
         f.write(f"Max workers: {args.max_workers}\n")
+        f.write(f"Include indels: {getattr(args, 'include_indels', False)}\n")
         f.write("\n")
         
         # Pipeline statistics
@@ -832,6 +835,7 @@ def run_full_pipeline(args):
     print(f"Size threshold: {args.size_thresh}")
     print(f"Max reads per consensus: {args.max_reads}")
     print(f"Max workers: {args.max_workers}")
+    print(f"Include indels: {getattr(args, 'include_indels', False)}")
     print(f"{'='*80}")
 
     # Create output directory
@@ -930,7 +934,8 @@ def run_full_pipeline(args):
         output_dir=variant_dir,
         combined_vcf=combined_vcf,
         max_workers=args.max_workers,
-        memory_monitor=getattr(args, 'memory_monitor', False)
+        memory_monitor=getattr(args, 'memory_monitor', False),
+        include_indels=getattr(args, 'include_indels', False),
     )
 
     # Pass ReferenceManager for multi-reference support
@@ -1038,6 +1043,7 @@ Examples:
     all_parser.add_argument('--min_probe_score', type=int, default=15, help='Minimal alignment score of probe for processing (default: 15)')
     all_parser.add_argument('--report', help='Path to output report file. Generates a summary report with execution time, parameters, and statistics.')
     all_parser.add_argument('--memory_monitor', action='store_true', help='Enable memory monitoring during consensus generation and variant calling (requires psutil)')
+    all_parser.add_argument('--include_indels', action='store_true', help='Include insertion/deletion variants during variant calling (default: disabled)')
     
     # Individual step commands
     extract_parser = subparsers.add_parser('extract', help='Extract UMIs from raw reads')
@@ -1074,6 +1080,7 @@ Examples:
     variant_parser.add_argument('--combined_vcf', required=True, help='Combined VCF output file')
     variant_parser.add_argument('--max_workers', type=int, default=4, help='Max parallel workers (default: 4)')
     variant_parser.add_argument('--memory_monitor', action='store_true', help='Enable memory monitoring (requires psutil)')
+    variant_parser.add_argument('--include_indels', action='store_true', help='Include insertion/deletion variants during variant calling (default: disabled)')
     
     analyze_parser = subparsers.add_parser('analyze', help='Analyze variants and generate detailed CSV')
     analyze_parser.add_argument('--input_vcf', required=True, help='Input combined VCF file')

@@ -27,7 +27,8 @@ except ImportError:
 
 
 def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
-                              reference_id: Optional[str] = None):
+                              reference_id: Optional[str] = None,
+                              include_indels: bool = False):
     """
     Extract all variants from SAM alignment and create VCF.
 
@@ -52,8 +53,7 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
         ref_seq = reference_file_or_seq
     
     # Read SAM alignment
-    # Use dictionary to deduplicate variants by position (chr:pos:ref:alt)
-    # This ensures only one variant per position is kept
+    # Use dictionary to deduplicate variants by (chr:pos:ref:alt)
     variants_dict = {}
     
     with open(sam_file, 'r') as f:
@@ -96,10 +96,8 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
                     for i in range(length):
                         if ref_pos < len(ref_seq) and seq_pos < len(seq):
                             if ref_seq[ref_pos] != seq[seq_pos]:
-                                # Found a mismatch!
-                                # Use position as key to deduplicate
-                                # If same position has different ALT, keep the first one encountered
-                                var_key = (parts[2], ref_pos + 1)  # chr, pos (1-based)
+                                # Found a mismatch.
+                                var_key = (parts[2], ref_pos + 1, ref_seq[ref_pos], seq[seq_pos])
                                 if var_key not in variants_dict:
                                     variants_dict[var_key] = {
                                         'chr': parts[2],
@@ -112,11 +110,64 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
                             seq_pos += 1
                 
                 elif op == 'D':  # Deletion in read (insertion in reference)
-                    # Skip reference positions
+                    if include_indels and ref_pos < len(ref_seq):
+                        deleted = ref_seq[ref_pos:ref_pos + length]
+                        if deleted:
+                            if ref_pos > 0:
+                                # Standard VCF anchored deletion.
+                                anchor = ref_seq[ref_pos - 1]
+                                var_pos = ref_pos  # 1-based anchor position
+                                ref_allele = anchor + deleted
+                                alt_allele = anchor
+                            else:
+                                # Deletion at start: anchor to following base.
+                                if ref_pos + length < len(ref_seq):
+                                    anchor = ref_seq[ref_pos + length]
+                                    var_pos = 1
+                                    ref_allele = deleted + anchor
+                                    alt_allele = anchor
+                                else:
+                                    # Entire reference deleted or malformed alignment; skip.
+                                    anchor = None
+                            if anchor is not None:
+                                var_key = (parts[2], var_pos, ref_allele, alt_allele)
+                                if var_key not in variants_dict:
+                                    variants_dict[var_key] = {
+                                        'chr': parts[2],
+                                        'pos': var_pos,
+                                        'ref': ref_allele,
+                                        'alt': alt_allele,
+                                        'qual': 30
+                                    }
+                    # Always advance reference for deletion.
                     ref_pos += length
                 
                 elif op == 'I':  # Insertion in read (deletion in reference)
-                    # Skip read positions
+                    if include_indels and seq_pos + length <= len(seq) and len(ref_seq) > 0:
+                        inserted = seq[seq_pos:seq_pos + length]
+                        if inserted:
+                            if ref_pos > 0:
+                                # Standard VCF anchored insertion.
+                                anchor = ref_seq[ref_pos - 1]
+                                var_pos = ref_pos  # 1-based anchor position
+                                ref_allele = anchor
+                                alt_allele = anchor + inserted
+                            else:
+                                # Insertion at start: anchor to first base.
+                                anchor = ref_seq[0]
+                                var_pos = 1
+                                ref_allele = anchor
+                                alt_allele = inserted + anchor
+                            var_key = (parts[2], var_pos, ref_allele, alt_allele)
+                            if var_key not in variants_dict:
+                                variants_dict[var_key] = {
+                                    'chr': parts[2],
+                                    'pos': var_pos,
+                                    'ref': ref_allele,
+                                    'alt': alt_allele,
+                                    'qual': 30
+                                }
+                    # Always advance read for insertion.
                     seq_pos += length
                 
                 elif op == 'S':  # Soft clip
@@ -153,7 +204,12 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
     
     return len(variants)
 
-def align_and_call_variants_sensitive(consensus_file, reference_file_or_manager, output_dir):
+def align_and_call_variants_sensitive(
+    consensus_file,
+    reference_file_or_manager,
+    output_dir,
+    include_indels: bool = False
+):
     """
     Align consensus to reference and call ALL variants using sensitive method.
 
@@ -216,7 +272,7 @@ def align_and_call_variants_sensitive(consensus_file, reference_file_or_manager,
 
                 # Step 2: Extract variants - pass reference sequence and ID directly
                 variant_count = extract_variants_from_sam(
-                    sam_file, ref_seq, vcf_file, reference_id=best_ref_id
+                    sam_file, ref_seq, vcf_file, reference_id=best_ref_id, include_indels=include_indels
                 )
 
                 # Clean up intermediate files
@@ -255,7 +311,9 @@ def align_and_call_variants_sensitive(consensus_file, reference_file_or_manager,
                              stderr=subprocess.PIPE, text=True)
 
             # Step 2: Extract variants directly from SAM
-            variant_count = extract_variants_from_sam(sam_file, reference_file, vcf_file)
+            variant_count = extract_variants_from_sam(
+                sam_file, reference_file, vcf_file, include_indels=include_indels
+            )
 
             # Clean up intermediate files
             os.remove(sam_file)
@@ -281,13 +339,20 @@ def _write_empty_vcf_with_ref(vcf_file: str, reference_id: str) -> None:
         # Using position 0 as a marker (will be filtered out in downstream processing)
         f.write(f"{reference_id}\t0\t.\t.\t.\t.\tWT\tREFERENCE_ID={reference_id}\t.\t.\n")
 
-def process_consensus_file_sensitive(consensus_file, reference_file, output_dir):
+def process_consensus_file_sensitive(
+    consensus_file,
+    reference_file,
+    output_dir,
+    include_indels: bool = False
+):
     """Process a single consensus file to generate VCF using sensitive method."""
     consensus_name = Path(consensus_file).stem
     
     try:
         # Align and call variants
-        vcf_result = align_and_call_variants_sensitive(consensus_file, reference_file, output_dir)
+        vcf_result = align_and_call_variants_sensitive(
+            consensus_file, reference_file, output_dir, include_indels=include_indels
+        )
         
         if isinstance(vcf_result, str) and vcf_result.endswith('.vcf'):
             # Count variants in the VCF

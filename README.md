@@ -43,7 +43,7 @@ umic-seq-pacbio all \
 - `CD-HIT` - UMI clustering
 - `Abpoa` - Consensus generation
 - `minimap2` - Sequence alignment for variant calling
-- `bcftools` - Variant calling (used internally)
+- `bcftools` - Optional VCF tooling for external post-processing
 
 Please install all of these and ensure they are in the PATH of your environment. Use e.g. conda to install these:
 ```bash
@@ -80,6 +80,7 @@ conda install -c bioconda cd-hit abpoa minimap2 bcftools
 **Performance:**
 - `--max_workers` (default: 4): Number of parallel workers for consensus generation and variant calling. Increase for faster processing if you have more CPU cores available.
 - `--memory_monitor`: Enable memory monitoring during consensus generation and variant calling. When enabled, the pipeline will dynamically adjust worker count and batch sizes based on system memory pressure, pause when memory is critically high, and display memory usage in progress output. Requires `psutil` package (`pip install psutil`). Disabled by default.
+- `--include_indels`: Include insertion/deletion variants during variant calling (default: disabled, SNP-only).
 
 **Reporting:**
 - `--report` (optional): Path to output report file. If provided, generates a comprehensive summary report including execution time, input parameters, pipeline statistics (UMIs extracted, clusters generated, consensus sequences, variants called), and output file locations. Should be a .txt file, not a directory.
@@ -92,7 +93,7 @@ The `all` command runs the complete pipeline:
 1. **UMI Extraction**: Extract UMIs from long reads using probe alignment
 2. **Clustering**: Cluster similar UMIs using ultra-fast hash-based algorithm. Sequences are normalized to forward orientation (based on probe alignment) to ensure consistent orientation within clusters.
 3. **Consensus Generation**: Generate consensus sequences using abpoa from consistently oriented sequences
-4. **Variant Calling**: Call variants using minimap2 and bcftools
+4. **Variant Calling**: Call variants using minimap2 and sensitive SAM parsing
 5. **Analysis**: Generate detailed CSV with mutation analysis
 
 ### Multi-Reference Support
@@ -160,7 +161,8 @@ umic-seq-pacbio variants \
   --reference reference.fasta \
   --output_dir variant_results \
   --combined_vcf combined_variants.vcf \
-  --max_workers 4
+  --max_workers 4 \
+  --include_indels
 
 # Analyze variants
 umic-seq-pacbio analyze \
@@ -346,7 +348,7 @@ The pipeline generates:
 - `consensus_results/`: Consensus sequences per cluster
 - `variant_results/`: Individual VCF files per cluster
 - `combined_variants.vcf`: Combined variant calls
-- `detailed_mutations.csv`: Detailed analysis with columns: `name`, `reference_id`, `consensus_sequence`, `mutations`, `hamming_distance`, `premature_stop`, `indelsyn`
+- `detailed_mutations.csv`: Detailed analysis with columns: `name`, `reference_id`, `consensus_sequence`, `mutations`, `hamming_distance`, `event_distance`, `premature_stop`, `indelsyn`, `indel_frameshifting`
 - `pool_variant_counts.csv`: wide table, rows = VCF entries (CHROM, POS, REF, ALT), columns = pools
 - `pool_haplotype_counts.csv`: rows = consensus haplotypes (cluster), columns = pools
   - Columns: `CONSENSUS`, `REFERENCE_ID`, `MUTATIONS` (nucleotide, position-sorted), `AA_MUTATIONS` (non-synonymous only, grouped by codon), plus per-pool count columns

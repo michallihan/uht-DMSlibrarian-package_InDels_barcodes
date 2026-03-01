@@ -438,9 +438,8 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
                     break
 
             if not valid:
-                # Fallback: record as codon number (amino acid position)
-                wt_aa = str(Seq(wt_codon).translate())
-                aa_muts.append(f"{wt_aa}{codon_pos + 1}X")
+                # Indel/complex allele fallback: preserve position information explicitly.
+                aa_muts.append(f"INDEL{codon_pos + 1}")
                 continue
 
             mut_codon_str = ''.join(mut_codon)
