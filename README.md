@@ -173,11 +173,12 @@ umic-seq-pacbio analyze \
 
 ### NGS Pool Counting (Illumina) with UMI matching and haplotypes
 
-This repository includes an NGS pooling/counting module to match Illumina paired-end reads back to consensus haplotypes and count per-variant and per-haplotype occurrences per pool.
+This repository includes an NGS pooling/counting module to match Illumina paired-end or single-end reads back to consensus haplotypes and count per-variant and per-haplotype occurrences per pool.
 
 Key features:
-- PEAR-based merging of R1/R2 per pool (fallback to on-the-fly merge)
+- Paired-end mode: PEAR-based merging of R1/R2 per pool (fallback to on-the-fly merge)
 - UMI extraction from assembled reads by taking the internal window (ignores first 22 and last 24 bases by default, these numbers should be configured for your reads)
+- Single-end mode: direct FASTQ scanning (no PEAR required)
 - Circular, strand-aware UMI-to-consensus matching
 - Optional mismatch tolerance for UMI matching
 - Per-variant counts (rows = VCF entries; columns = pools)
@@ -185,7 +186,8 @@ Key features:
 - Deduplicated by non-synonamous amino acid mutational identity
 
 Requirements:
-- PEAR installed and available in PATH (e.g., `conda install -c bioconda pear`)
+- PEAR installed and available in PATH for `--reads paired` mode (e.g., `conda install -c bioconda pear`)
+- PEAR is not required for `--reads single` mode
 
 Usage:
 ```bash
@@ -198,6 +200,7 @@ umic-seq-pacbio ngs_count \
   --umi_len 52 \
   --umi_loc up \
   --umi_mismatches 0 \
+  --reads paired \
   --left_ignore 22 \
   --right_ignore 24 \
   --pear_min_overlap 20 \
@@ -211,6 +214,7 @@ Inputs:
 - `probe`: probe FASTA (used only for logging; UMI extraction for Illumina uses your defined trimming rules)
 - `reference`: reference FASTA for amino acid mapping (fasta should be bases)
 - `--umi_mismatches` (default: 0): Max mismatches allowed when matching UMI to consensus (0 for exact matching)
+- `--reads` (default: paired): Read layout for pool FASTQs. Use `paired` for R1/R2 data (PEAR/on-the-fly merge) or `single` for single-end FASTQs.
 - `--pear_min_overlap` (default: 20): Minimum overlap length for PEAR read merging. Lower values allow merging of reads with shorter overlaps.
 - `--pear_yolo`: Maximally permissive PEAR settings. Disables the p-value statistical test (`-p 1.0`) and sets minimum overlap to 1 unless `--pear_min_overlap` is explicitly specified. Useful when reads have very short or variable overlaps.
 
@@ -218,7 +222,7 @@ Outputs:
 - `pool_variant_counts.csv`: wide table, rows = VCF entries (CHROM, POS, REF, ALT), columns = pools
 - `pool_haplotype_counts.csv`: rows = consensus haplotypes (cluster), columns = pools
   - Columns: `CONSENSUS`, `REFERENCE_ID`, `MUTATIONS` (nucleotide, position-sorted), `AA_MUTATIONS` (non-synonymous only, grouped by codon), plus per-pool count columns
-  - Example AA format: `S45F+Y76P`; wild type is `WT`
+  - Example AA format: `S45F+Y76P` or in-frame indels like `T241del`, `T241insAT`; wild type is `WT`
 - `merged_on_nonsyn_counts.csv`: haplotype counts merged by identical (REFERENCE_ID, AA_MUTATIONS) patterns
   - Columns: `REFERENCE_ID`, `AA_MUTATIONS`, `CONSENSUS_IDS`, `NUC_MUTATIONS`, plus per-pool count columns
   - Keeps genes separate when using multi-reference mode
@@ -271,9 +275,10 @@ umic-seq-pacbio fitness \
 - `--shrinkage` (default: `none`): Optional post-fit fitness correction (`none`, `normal_prior`)
 - `--shrinkage_prior_mean` (default: `0.0`): Prior mean used when shrinkage is enabled
 - `--shrinkage_prior_var` (default: `1.0`): Prior variance used when shrinkage is enabled
+- `--diagnostics_distance` (default: `hamming`): Distance metric for diagnostics plots (`hamming`, `levenshtein`, `aa_event_distance`)
 
 **Outputs:**
-- `fitness_analysis_results.csv`: Processed data with fitness calculations, relative frequencies, mutation annotations, uncertainty columns, and optional shrinkage columns
+- `fitness_analysis_results.csv`: Processed data with fitness calculations, relative frequencies, mutation annotations, uncertainty columns, optional shrinkage columns, and distance metrics (`hamming`, `levenshtein`, `aa_event_distance`)
 - `error_model_report.html`: Detailed visual report of model fit, diagnostics, and per-variant uncertainty (if `--report_html true`)
   - Includes model workflow, stage variance composition, stage glossary, identifiability diagnostics, and shrinkage visuals
 - `error_model_parameters.csv`: Fitted model parameter estimates
@@ -283,7 +288,7 @@ umic-seq-pacbio fitness \
 - `error_model_stage_contributions_variant.csv`: Per-variant stage attribution (absolute variance and fractions)
 - `error_model_stage_contributions_global.csv`: Global stage attribution summary across all variants
 - `error_model_identifiability.json`: Boundaries and identifiability diagnostics from model fitting
-- `mutability_plot.png`: Average fitness at each position for Hamming 1 (single) mutants, relative to WT
+- `mutability_plot.png`: Average fitness at each position for distance-1 mutants (based on `--diagnostics_distance`), relative to WT
 - `mutability_plot_{AA}.png`: Mutability plot filtered to specific amino acid (if `--aa_filter` used)
 - `mutability_plot_shrunk.png`: Same mutability plot computed from `fitness_shrunk` (when available)
 - `mutability_plot_{AA}_shrunk.png`: Amino-acid-filtered shrinkage mutability plot (when available)
@@ -296,8 +301,8 @@ umic-seq-pacbio fitness \
   - Proline mutations
   - All other mutations
 - `fitness_distributions_shrunk.png`: Same single-mutant KDEs using `fitness_shrunk` (when available)
-- `hamming_distributions.png`: Overlaid KDE plots for fitness distributions at Hamming distances 1-5
-- `hamming_distributions_shrunk.png`: Same Hamming KDEs using `fitness_shrunk` (when available)
+- `hamming_distributions.png`: Overlaid KDE plots for fitness distributions at distances 1-5 using `--diagnostics_distance` (filename kept for compatibility)
+- `hamming_distributions_shrunk.png`: Same distance KDEs using `fitness_shrunk` (when available)
 - `reproducibility_plot.png`: Pairwise comparison heatmaps of fitness across replicate pairs (only generated if ≥2 replicates)
   - Shows correlation between replicates with density heatmaps (blue→red color scheme)
 - `reproducibility_plot_shrunk.png`: Shrinkage-adjusted replicate comparison heatmaps (when available)
@@ -327,7 +332,8 @@ umic-seq-pacbio fitness \
   - `weight_obs = tau^2 / (tau^2 + sigma^2)`
   - `fitness_shrunk = weight_obs * fitness_avg + (1 - weight_obs) * mu0`
 - Epistasis analysis requires both single and double mutants to be present in the dataset
-- Mutability plots show average fitness aggregated across all single mutants at each position, relative to WT
+- Mutability plots show average fitness aggregated across all distance-1 mutants at each position, relative to WT
+- `aa_event_distance` counts AA-level edit events from WT to variant (including whole-codon indel events)
 - Reproducibility plot requires at least 2 replicate pairs
 - When using `--group_by_reference`, all plots are generated twice: once for the combined dataset and once per reference template in subdirectories
 
@@ -352,7 +358,7 @@ The pipeline generates:
 - `pool_variant_counts.csv`: wide table, rows = VCF entries (CHROM, POS, REF, ALT), columns = pools
 - `pool_haplotype_counts.csv`: rows = consensus haplotypes (cluster), columns = pools
   - Columns: `CONSENSUS`, `REFERENCE_ID`, `MUTATIONS` (nucleotide, position-sorted), `AA_MUTATIONS` (non-synonymous only, grouped by codon), plus per-pool count columns
-  - Example AA format: `S45F+Y76P`; wild type is `WT`
+  - Example AA format: `S45F+Y76P` or in-frame indels like `T241del`, `T241insAT`; wild type is `WT`
 - `merged_on_nonsyn_counts.csv`: haplotype counts merged by identical (REFERENCE_ID, AA_MUTATIONS) patterns
   - Columns: `REFERENCE_ID`, `AA_MUTATIONS`, `CONSENSUS_IDS`, `NUC_MUTATIONS`, plus per-pool count columns
 - `fitness_analysis_results.csv`: Processed fitness data with log ratios, annotations, model-derived uncertainty, and optional shrinkage outputs (from fitness analysis step)

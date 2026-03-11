@@ -1089,7 +1089,7 @@ Examples:
     
     # NGS counting command
     ngs_parser = subparsers.add_parser('ngs_count', help='Count pool reads per variant via UMI matching')
-    ngs_parser.add_argument('--pools_dir', required=True, help='Directory containing per-pool folders with R1/R2 fastqs')
+    ngs_parser.add_argument('--pools_dir', required=True, help='Directory containing per-pool folders with FASTQ files')
     ngs_parser.add_argument('--consensus_dir', required=True, help='Consensus directory (from consensus step)')
     ngs_parser.add_argument('--variants_dir', required=True, help='Variants directory with per-consensus VCFs')
     ngs_parser.add_argument('--probe', required=True, help='Probe FASTA file (same used for UMI extraction)')
@@ -1097,6 +1097,7 @@ Examples:
     ngs_parser.add_argument('--umi_len', type=int, default=52, help='UMI length (default: 52)')
     ngs_parser.add_argument('--umi_loc', type=str, default='up', choices=['up','down'], help='UMI location relative to probe (default: up)')
     ngs_parser.add_argument('--umi_mismatches', type=int, default=0, help='Max UMI mismatches allowed (default: 0)')
+    ngs_parser.add_argument('--reads', type=str, choices=['paired', 'single'], default='paired', help='Read layout for NGS pools: paired (uses PEAR/on-the-fly merge) or single (no PEAR, direct scan)')
     ngs_parser.add_argument('--output', required=True, help='Output counts CSV file')
     ngs_parser.add_argument('--left_ignore', type=int, default=22, help='Bases to ignore from start of assembled read (default: 22)')
     ngs_parser.add_argument('--right_ignore', type=int, default=24, help='Bases to ignore from end of assembled read (default: 24)')
@@ -1125,6 +1126,7 @@ Examples:
     fitness_parser.add_argument('--shrinkage', type=str, default='none', choices=['none', 'normal_prior'], help='Optional fitness shrinkage mode (default: none)')
     fitness_parser.add_argument('--shrinkage_prior_mean', type=float, default=0.0, help='Prior mean for shrinkage if mode is normal_prior (default: 0.0)')
     fitness_parser.add_argument('--shrinkage_prior_var', type=float, default=1.0, help='Prior variance for shrinkage if mode is normal_prior (default: 1.0)')
+    fitness_parser.add_argument('--diagnostics_distance', type=str, default='hamming', choices=['hamming', 'levenshtein', 'aa_event_distance'], help='Distance metric for diagnostics plots (default: hamming)')
     
     # GUI command
     gui_parser = subparsers.add_parser('gui', help='Launch interactive web-based GUI')
@@ -1195,7 +1197,8 @@ Examples:
             args.right_ignore,
             pear_overlap,
             args.pear_yolo,
-            args.umi_mismatches
+            args.umi_mismatches,
+            args.reads
         )
     elif args.command == 'fitness':
         print("=" * 60)
@@ -1222,6 +1225,7 @@ Examples:
             args.shrinkage,
             args.shrinkage_prior_mean,
             args.shrinkage_prior_var,
+            args.diagnostics_distance,
         )
     elif args.command == 'gui':
         try:

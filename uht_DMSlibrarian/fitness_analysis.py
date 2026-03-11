@@ -37,17 +37,207 @@ plt.rcParams['savefig.dpi'] = 300
 
 def parse_aa_mutations(aa_mut_str: str) -> List[Tuple[str, int, str]]:
     """Parse AA mutation string like 'S45F+Y76P' into list of (wt, pos, mut) tuples.
-    Returns empty list for 'WT'.
+    Returns empty list for 'WT'. Indel/complex tokens are skipped.
     """
     if aa_mut_str == 'WT' or not aa_mut_str:
         return []
-    mutations = []
-    # Pattern: single letter, number, single letter (e.g., S45F)
-    pattern = r'([A-Z])(\d+)([A-Z*])'
-    for match in re.finditer(pattern, aa_mut_str):
-        wt, pos, mut = match.groups()
-        mutations.append((wt, int(pos), mut))
+    mutations: List[Tuple[str, int, str]] = []
+    for token in split_aa_mutation_tokens(aa_mut_str):
+        match = re.fullmatch(r'([A-Z*])(\d+)([A-Z*])', token)
+        if match:
+            wt, pos, mut = match.groups()
+            mutations.append((wt, int(pos), mut))
     return mutations
+
+
+def split_aa_mutation_tokens(aa_mut_str: str) -> List[str]:
+    """Split AA mutation string into per-event tokens."""
+    if aa_mut_str == 'WT' or not aa_mut_str:
+        return []
+    return [tok for tok in aa_mut_str.split('+') if tok]
+
+
+def _levenshtein_distance(a: str, b: str) -> int:
+    """Classic Levenshtein edit distance."""
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i]
+        for j, cb in enumerate(b, start=1):
+            insert_cost = curr[j - 1] + 1
+            delete_cost = prev[j] + 1
+            replace_cost = prev[j - 1] + (0 if ca == cb else 1)
+            curr.append(min(insert_cost, delete_cost, replace_cost))
+        prev = curr
+    return prev[-1]
+
+
+def _token_wt_mut(token: str) -> Tuple[str, str]:
+    """Extract WT and mutant AA segments for one token."""
+    del_match = re.fullmatch(r'([A-Z*]+)(\d+)del([A-Z*]*)', token)
+    if del_match:
+        wt, _, mut = del_match.groups()
+        return wt, mut
+
+    ins_match = re.fullmatch(r'([A-Z*]+)(\d+)ins([A-Z*]+)', token)
+    if ins_match:
+        wt, _, mut = ins_match.groups()
+        return wt, mut
+
+    sub_or_legacy_match = re.fullmatch(r'([A-Z*]+)(\d+)([A-Z*]+)', token)
+    if sub_or_legacy_match:
+        wt, _, mut = sub_or_legacy_match.groups()
+        return wt, mut
+
+    frameshift_match = re.fullmatch(r'frameshift[_-]?(\d+)?', token)
+    if frameshift_match:
+        return "X", ""
+
+    return "", ""
+
+
+def calculate_aa_event_distance(aa_mut_str: str) -> int:
+    """Count AA difference events from WT to variant, including indel events."""
+    distance = 0
+    for token in split_aa_mutation_tokens(aa_mut_str):
+        wt, mut = _token_wt_mut(token)
+        if wt or mut:
+            distance += _levenshtein_distance(wt, mut)
+        else:
+            # Fallback for unknown token formats: count as one event.
+            distance += 1
+    return distance
+
+
+def calculate_levenshtein_distance(aa_mut_str: str) -> int:
+    """Levenshtein-based AA distance from WT to variant tokenization."""
+    return calculate_aa_event_distance(aa_mut_str)
+
+
+def _token_core_parts(token: str) -> Optional[Tuple[str, int, str]]:
+    """Parse a token into (wt_segment, end_pos, mut_segment)."""
+    m = re.fullmatch(r'([A-Z*]+)(\d+)del([A-Z*]*)', token)
+    if m:
+        wt, pos, mut = m.groups()
+        return wt, int(pos), mut
+    m = re.fullmatch(r'([A-Z*]+)(\d+)ins([A-Z*]+)', token)
+    if m:
+        wt, pos, mut = m.groups()
+        return wt, int(pos), mut
+    m = re.fullmatch(r'([A-Z*]+)(\d+)([A-Z*]+)', token)
+    if m:
+        wt, pos, mut = m.groups()
+        return wt, int(pos), mut
+    return None
+
+
+def _token_edit_event_labels(token: str) -> List[str]:
+    """Decompose a token into single-event labels using minimal AA edit operations."""
+    parsed = _token_core_parts(token)
+    if not parsed:
+        return [token] if token else []
+
+    wt, end_pos, mut = parsed
+    start_pos = end_pos - len(wt) + 1
+
+    # DP table for edit distance and traceback
+    n, m = len(wt), len(mut)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    bt: List[List[Optional[str]]] = [[None] * (m + 1) for _ in range(n + 1)]
+
+    for i in range(1, n + 1):
+        dp[i][0] = i
+        bt[i][0] = 'D'
+    for j in range(1, m + 1):
+        dp[0][j] = j
+        bt[0][j] = 'I'
+
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            cost_sub = dp[i - 1][j - 1] + (0 if wt[i - 1] == mut[j - 1] else 1)
+            cost_del = dp[i - 1][j] + 1
+            cost_ins = dp[i][j - 1] + 1
+            best = min(cost_sub, cost_del, cost_ins)
+            dp[i][j] = best
+            if best == cost_sub:
+                bt[i][j] = 'M' if wt[i - 1] == mut[j - 1] else 'S'
+            elif best == cost_del:
+                bt[i][j] = 'D'
+            else:
+                bt[i][j] = 'I'
+
+    ops: List[Tuple[str, int, str, str]] = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        op = bt[i][j]
+        if op in ('M', 'S'):
+            wt_char = wt[i - 1]
+            mut_char = mut[j - 1]
+            pos = start_pos + i - 1
+            if op == 'S':
+                ops.append(('S', pos, wt_char, mut_char))
+            i -= 1
+            j -= 1
+        elif op == 'D':
+            wt_char = wt[i - 1]
+            pos = start_pos + i - 1
+            ops.append(('D', pos, wt_char, ''))
+            i -= 1
+        elif op == 'I':
+            mut_char = mut[j - 1]
+            anchor_idx = max(i - 1, 0)
+            anchor_wt = wt[anchor_idx] if wt else ''
+            anchor_pos = start_pos + anchor_idx
+            ops.append(('I', anchor_pos, anchor_wt, mut_char))
+            j -= 1
+        else:
+            break
+
+    ops.reverse()
+
+    labels: List[str] = []
+    for op, pos, wt_char, mut_char in ops:
+        if op == 'S':
+            labels.append(f"{wt_char}{pos}{mut_char}")
+        elif op == 'D':
+            labels.append(f"{wt_char}{pos}del")
+        elif op == 'I':
+            if wt_char:
+                labels.append(f"{wt_char}{pos}ins{wt_char}{mut_char}")
+            else:
+                labels.append(f"ins{mut_char}")
+
+    return labels
+
+
+def extract_epistasis_event_labels(aa_mut_str: str) -> List[str]:
+    """Expand an AA mutation string into per-event labels for epistasis matching."""
+    labels: List[str] = []
+    for token in split_aa_mutation_tokens(aa_mut_str):
+        labels.extend(_token_edit_event_labels(token))
+    return labels
+
+
+def aa_mutation_has_stop(aa_mut_str: str) -> bool:
+    """Return True if any token explicitly introduces/contains a stop codon marker."""
+    return '*' in aa_mut_str
+
+
+def token_has_indel_event(token: str) -> bool:
+    """Return True if token represents an insertion/deletion/frameshift event."""
+    if re.search(r'frameshift|ins|del', token, re.IGNORECASE):
+        return True
+    parsed = _token_core_parts(token)
+    if not parsed:
+        return False
+    wt, _, mut = parsed
+    return len(wt) != len(mut)
 
 
 def get_hamming_distance(mut1: List[Tuple[str, int, str]], mut2: List[Tuple[str, int, str]]) -> int:
@@ -93,6 +283,7 @@ def run_fitness_analysis(
     shrinkage: str = "none",
     shrinkage_prior_mean: float = 0.0,
     shrinkage_prior_var: float = 1.0,
+    diagnostics_distance: str = "hamming",
 ) -> bool:
     """
     Run fitness analysis on merged counts CSV.
@@ -121,6 +312,7 @@ def run_fitness_analysis(
         print(f"Min input threshold: {min_input}")
         print(f"Group by reference: {group_by_reference}")
         print(f"Error model: {error_model}")
+        print(f"Diagnostics distance: {diagnostics_distance}")
 
         # Load data
         print(f"\nLoading data from: {input_csv}")
@@ -340,7 +532,31 @@ def run_fitness_analysis(
         df_filtered['mutations_parsed'] = df_filtered['AA_MUTATIONS'].apply(parse_aa_mutations)
         df_filtered['n_mutations'] = df_filtered['mutations_parsed'].apply(len)
         df_filtered['hamming'] = df_filtered['n_mutations']
-        
+        df_filtered['mutation_tokens'] = df_filtered['AA_MUTATIONS'].apply(split_aa_mutation_tokens)
+        df_filtered['levenshtein'] = df_filtered['AA_MUTATIONS'].apply(calculate_levenshtein_distance)
+        df_filtered['aa_event_distance'] = df_filtered['AA_MUTATIONS'].apply(calculate_aa_event_distance)
+
+        # Boolean flag for variants containing any true indel-like AA event.
+        df_filtered['has_indel'] = df_filtered['mutation_tokens'].apply(
+            lambda tokens: any(token_has_indel_event(tok) for tok in tokens)
+        )
+
+        distance_col_map = {
+            "hamming": "hamming",
+            "levenshtein": "levenshtein",
+            "aa_event_distance": "aa_event_distance",
+        }
+        distance_label_map = {
+            "hamming": "Hamming",
+            "levenshtein": "Levenshtein",
+            "aa_event_distance": "AA Event Distance",
+        }
+        if diagnostics_distance not in distance_col_map:
+            print(f"ERROR: Unsupported diagnostics distance '{diagnostics_distance}'. Use one of: {list(distance_col_map.keys())}")
+            return False
+        distance_col = distance_col_map[diagnostics_distance]
+        distance_label = distance_label_map[diagnostics_distance]
+
         # Identify mutation types
         df_filtered['has_stop'] = df_filtered['mutations_parsed'].apply(
             lambda muts: any(is_stop_codon(m) for m in muts)
@@ -362,24 +578,24 @@ def run_fitness_analysis(
         print("\nGenerating plots for all mutants...")
         
         # 1. Mutability plots (unshrunk + optional shrunk)
-        plot_mutability(df_filtered, output_dir, aa_filter, fitness_col="fitness_avg", output_suffix="")
+        plot_mutability(df_filtered, output_dir, aa_filter, fitness_col="fitness_avg", output_suffix="", distance_col=distance_col, distance_label=distance_label)
         if "fitness_shrunk" in df_filtered.columns:
-            plot_mutability(df_filtered, output_dir, aa_filter, fitness_col="fitness_shrunk", output_suffix="_shrunk")
+            plot_mutability(df_filtered, output_dir, aa_filter, fitness_col="fitness_shrunk", output_suffix="_shrunk", distance_col=distance_col, distance_label=distance_label)
         
         # 2. Epistasis plots (unshrunk + optional shrunk)
-        plot_epistasis_single_double(df_filtered, output_dir, fitness_col="fitness_avg", output_suffix="")
+        plot_epistasis_single_double(df_filtered, output_dir, fitness_col="fitness_avg", output_suffix="", distance_col=distance_col, distance_label=distance_label)
         if "fitness_shrunk" in df_filtered.columns:
-            plot_epistasis_single_double(df_filtered, output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk")
+            plot_epistasis_single_double(df_filtered, output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk", distance_col=distance_col, distance_label=distance_label)
         
         # 3. Fitness distributions (unshrunk + optional shrunk)
-        plot_fitness_distributions(df_filtered, output_dir, fitness_col="fitness_avg", output_suffix="")
+        plot_fitness_distributions(df_filtered, output_dir, fitness_col="fitness_avg", output_suffix="", distance_col=distance_col, distance_label=distance_label)
         if "fitness_shrunk" in df_filtered.columns:
-            plot_fitness_distributions(df_filtered, output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk")
+            plot_fitness_distributions(df_filtered, output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk", distance_col=distance_col, distance_label=distance_label)
         
         # 4. Hamming distance distributions (unshrunk + optional shrunk)
-        plot_hamming_distributions(df_filtered, output_dir, fitness_col="fitness_avg", output_suffix="")
+        plot_hamming_distributions(df_filtered, output_dir, fitness_col="fitness_avg", output_suffix="", distance_col=distance_col, distance_label=distance_label)
         if "fitness_shrunk" in df_filtered.columns:
-            plot_hamming_distributions(df_filtered, output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk")
+            plot_hamming_distributions(df_filtered, output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk", distance_col=distance_col, distance_label=distance_label)
         
         # 5. Reproducibility plots (if multiple replicate pairs)
         if len(fitness_cols) >= 2:
@@ -441,30 +657,30 @@ def run_fitness_analysis(
 
                 # Generate per-reference plots
                 try:
-                    plot_mutability(ref_df, ref_output_dir, aa_filter, fitness_col="fitness_avg", output_suffix="")
+                    plot_mutability(ref_df, ref_output_dir, aa_filter, fitness_col="fitness_avg", output_suffix="", distance_col=distance_col, distance_label=distance_label)
                     if "fitness_shrunk" in ref_df.columns:
-                        plot_mutability(ref_df, ref_output_dir, aa_filter, fitness_col="fitness_shrunk", output_suffix="_shrunk")
+                        plot_mutability(ref_df, ref_output_dir, aa_filter, fitness_col="fitness_shrunk", output_suffix="_shrunk", distance_col=distance_col, distance_label=distance_label)
                 except Exception as e:
                     print(f"    Warning: mutability plot failed: {e}")
 
                 try:
-                    plot_epistasis_single_double(ref_df, ref_output_dir, fitness_col="fitness_avg", output_suffix="")
+                    plot_epistasis_single_double(ref_df, ref_output_dir, fitness_col="fitness_avg", output_suffix="", distance_col=distance_col, distance_label=distance_label)
                     if "fitness_shrunk" in ref_df.columns:
-                        plot_epistasis_single_double(ref_df, ref_output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk")
+                        plot_epistasis_single_double(ref_df, ref_output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk", distance_col=distance_col, distance_label=distance_label)
                 except Exception as e:
                     print(f"    Warning: epistasis plot failed: {e}")
 
                 try:
-                    plot_fitness_distributions(ref_df, ref_output_dir, fitness_col="fitness_avg", output_suffix="")
+                    plot_fitness_distributions(ref_df, ref_output_dir, fitness_col="fitness_avg", output_suffix="", distance_col=distance_col, distance_label=distance_label)
                     if "fitness_shrunk" in ref_df.columns:
-                        plot_fitness_distributions(ref_df, ref_output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk")
+                        plot_fitness_distributions(ref_df, ref_output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk", distance_col=distance_col, distance_label=distance_label)
                 except Exception as e:
                     print(f"    Warning: fitness distribution plot failed: {e}")
 
                 try:
-                    plot_hamming_distributions(ref_df, ref_output_dir, fitness_col="fitness_avg", output_suffix="")
+                    plot_hamming_distributions(ref_df, ref_output_dir, fitness_col="fitness_avg", output_suffix="", distance_col=distance_col, distance_label=distance_label)
                     if "fitness_shrunk" in ref_df.columns:
-                        plot_hamming_distributions(ref_df, ref_output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk")
+                        plot_hamming_distributions(ref_df, ref_output_dir, fitness_col="fitness_shrunk", output_suffix="_shrunk", distance_col=distance_col, distance_label=distance_label)
                 except Exception as e:
                     print(f"    Warning: hamming distribution plot failed: {e}")
 
@@ -563,6 +779,8 @@ def plot_mutability(
     aa_filter: Optional[str] = None,
     fitness_col: str = "fitness_avg",
     output_suffix: str = "",
+    distance_col: str = "hamming",
+    distance_label: str = "Hamming",
 ):
     """Plot average fitness at each position for Hamming 1 mutants, relative to WT."""
     if fitness_col not in df.columns:
@@ -581,12 +799,12 @@ def plot_mutability(
     # Filter to Hamming 1 (single mutants) and Hamming 2 (double mutants) if filtering by AA
     if aa_filter is not None:
         # Include singles and doubles (doubles will be included if they contain the filtered AA)
-        hamming1 = df[df['hamming'] == 1].copy()
-        hamming2 = df[df['hamming'] == 2].copy()
-        combined = pd.concat([hamming1, hamming2], ignore_index=True)
+        dist1 = df[df[distance_col] == 1].copy()
+        dist2 = df[df[distance_col] == 2].copy()
+        combined = pd.concat([dist1, dist2], ignore_index=True)
     else:
         # Only singles if no filter
-        combined = df[df['hamming'] == 1].copy()
+        combined = df[df[distance_col] == 1].copy()
     
     if len(combined) == 0:
         print("    WARNING: No mutants found, skipping mutability plot")
@@ -643,7 +861,7 @@ def plot_mutability(
     ax.axhline(y=0, color='black', linestyle='-', linewidth=1)
     ax.set_xlabel('Amino Acid Position')
     ax.set_ylabel('Average Fitness Relative to WT (log ratio)')
-    title = f'Mutability: Average Fitness by Position (Hamming 1, Relative to WT) ({label})'
+    title = f'Mutability: Average Fitness by Position ({distance_label} 1, Relative to WT) ({label})'
     if aa_filter:
         title += f' - {aa_filter} only'
     ax.set_title(title)
@@ -663,6 +881,8 @@ def plot_epistasis_single_double(
     output_dir: str,
     fitness_col: str = "fitness_avg",
     output_suffix: str = "",
+    distance_col: str = "hamming",
+    distance_label: str = "Hamming",
 ):
     """Plot epistasis: sum of single mutant fitnesses vs double mutant fitness.
     Excludes stop codons from analysis.
@@ -674,13 +894,12 @@ def plot_epistasis_single_double(
     label = "shrunk" if fitness_col == "fitness_shrunk" else "unshrunk"
     print(f"  Generating epistasis plot ({label}; single + single = double)...")
     
-    # Get all single mutants, excluding stop codons
-    singles = df[df['hamming'] == 1].copy()
-    singles = singles[~singles['has_stop']].copy()  # Remove stop codons
-    
-    # Get all double mutants, excluding those with stop codons
-    doubles = df[df['hamming'] == 2].copy()
-    doubles = doubles[~doubles['has_stop']].copy()  # Remove stop codons
+    # Get all single and double mutants under selected distance metric, excluding stop codons
+    singles = df[df[distance_col] == 1].copy()
+    singles = singles[~singles['AA_MUTATIONS'].apply(aa_mutation_has_stop)].copy()
+
+    doubles = df[df[distance_col] == 2].copy()
+    doubles = doubles[~doubles['AA_MUTATIONS'].apply(aa_mutation_has_stop)].copy()
     
     if len(singles) == 0 or len(doubles) == 0:
         print("    WARNING: Need both single and double mutants for epistasis plot")
@@ -699,22 +918,17 @@ def plot_epistasis_single_double(
     labels = []
     
     for _, row in doubles.iterrows():
-        muts = row['mutations_parsed']
-        if len(muts) == 2:
-            (wt1, pos1, mut1), (wt2, pos2, mut2) = muts
-            # Skip if either mutation is a stop codon
-            if mut1 == '*' or mut2 == '*':
-                continue
-            # Create single mutation strings
-            single1 = f"{wt1}{pos1}{mut1}"
-            single2 = f"{wt2}{pos2}{mut2}"
-            
-            if single1 in single_index and single2 in single_index:
-                sum_singles = single_index[single1] + single_index[single2]
-                double_fit = row[fitness_col]
-                x_vals.append(sum_singles)
-                y_vals.append(double_fit)
-                labels.append(f"{single1}+{single2}")
+        event_labels = extract_epistasis_event_labels(row['AA_MUTATIONS'])
+        if len(event_labels) != 2:
+            continue
+
+        single1, single2 = event_labels
+        if single1 in single_index and single2 in single_index:
+            sum_singles = single_index[single1] + single_index[single2]
+            double_fit = row[fitness_col]
+            x_vals.append(sum_singles)
+            y_vals.append(double_fit)
+            labels.append(f"{single1}+{single2}")
     
     if len(x_vals) == 0:
         print("    WARNING: No double mutants with both singles present")
@@ -731,7 +945,7 @@ def plot_epistasis_single_double(
     
     ax.set_xlabel(f"Sum of Single Mutant Fitnesses ({fitness_col})")
     ax.set_ylabel(f"Double Mutant Fitness ({fitness_col})")
-    ax.set_title(f"Epistasis: Single + Single = Double Mutants ({label})")
+    ax.set_title(f"Epistasis: Single + Single = Double Mutants ({distance_label}-based, {label})")
     ax.grid(True, alpha=0.3)
     ax.legend()
     
@@ -752,6 +966,8 @@ def plot_fitness_distributions(
     output_dir: str,
     fitness_col: str = "fitness_avg",
     output_suffix: str = "",
+    distance_col: str = "hamming",
+    distance_label: str = "Hamming",
 ):
     """Plot overlaid KDE plots for single mutants: stop codons, proline, others."""
     if fitness_col not in df.columns:
@@ -761,7 +977,7 @@ def plot_fitness_distributions(
     print(f"  Generating fitness distribution plot ({label})...")
     
     # Filter to single mutants only
-    singles = df[df['hamming'] == 1].copy()
+    singles = df[df[distance_col] == 1].copy()
     
     if len(singles) == 0:
         print("    WARNING: No single mutants found")
@@ -784,7 +1000,7 @@ def plot_fitness_distributions(
     
     ax.set_xlabel('Fitness (log ratio)')
     ax.set_ylabel('Density')
-    ax.set_title(f'Fitness Distribution: Single Mutants by Type ({label})')
+    ax.set_title(f'Fitness Distribution: Distance-1 Mutants by Type ({distance_label}, {label})')
     ax.legend()
     ax.grid(True, alpha=0.3)
     
@@ -800,27 +1016,29 @@ def plot_hamming_distributions(
     output_dir: str,
     fitness_col: str = "fitness_avg",
     output_suffix: str = "",
+    distance_col: str = "hamming",
+    distance_label: str = "Hamming",
 ):
     """Plot overlaid KDE plots for fitness at different Hamming distances (1-5)."""
     if fitness_col not in df.columns:
         print(f"    WARNING: Fitness column '{fitness_col}' not found, skipping Hamming distribution plot")
         return
     label = "shrunk" if fitness_col == "fitness_shrunk" else "unshrunk"
-    print(f"  Generating Hamming distance distribution plot ({label})...")
+    print(f"  Generating {distance_label} distance distribution plot ({label})...")
     
     fig, ax = plt.subplots(figsize=(10, 6))
     
     colors = plt.cm.viridis(np.linspace(0, 1, 5))
     
-    for hamming in range(1, 6):
-        hamming_data = df[df['hamming'] == hamming][fitness_col]
-        if len(hamming_data) > 0:
-            sns.kdeplot(hamming_data, label=f'Hamming {hamming} (n={len(hamming_data)})', 
-                       ax=ax, linewidth=2, color=colors[hamming-1])
+    for distance_value in range(1, 6):
+        dist_data = df[df[distance_col] == distance_value][fitness_col]
+        if len(dist_data) > 0:
+            sns.kdeplot(dist_data, label=f'{distance_label} {distance_value} (n={len(dist_data)})', 
+                       ax=ax, linewidth=2, color=colors[distance_value-1])
     
     ax.set_xlabel('Fitness (log ratio)')
     ax.set_ylabel('Density')
-    ax.set_title(f'Fitness Distribution by Hamming Distance ({label})')
+    ax.set_title(f'Fitness Distribution by {distance_label} Distance ({label})')
     ax.legend()
     ax.grid(True, alpha=0.3)
     
@@ -1145,6 +1363,9 @@ Examples:
                        help='Prior mean for shrinkage when --shrinkage normal_prior (default: 0.0)')
     parser.add_argument('--shrinkage_prior_var', type=float, default=1.0,
                        help='Prior variance for shrinkage when --shrinkage normal_prior (default: 1.0)')
+    parser.add_argument('--diagnostics_distance', type=str, default='hamming',
+                       choices=['hamming', 'levenshtein', 'aa_event_distance'],
+                       help='Distance metric for diagnostics plots (default: hamming)')
 
     args = parser.parse_args()
 
@@ -1169,6 +1390,7 @@ Examples:
         args.shrinkage,
         args.shrinkage_prior_mean,
         args.shrinkage_prior_var,
+        args.diagnostics_distance,
     )
     
     sys.exit(0 if success else 1)

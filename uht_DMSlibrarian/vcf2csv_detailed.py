@@ -226,8 +226,8 @@ def _inframe_event_points(reference_protein: str, alt_protein: str) -> int:
 def format_inframe_indel_amino_acid(reference_protein: str, alt_protein: str) -> str:
     """
     Format in-frame indel-like protein change using compact notation:
-      - T241TA
-      - T241GA
+      - T241insAT
+      - S68insSP
       - T241del
       - AT241del
       - AT241delG
@@ -243,13 +243,13 @@ def format_inframe_indel_amino_acid(reference_protein: str, alt_protein: str) ->
         if anchor_idx <= 0 or anchor_idx > len(reference_protein):
             return f"ins{start_aa}{alt_seg}"
         anchor_aa = reference_protein[anchor_idx - 1]
-        return f"{anchor_aa}{anchor_idx}{anchor_aa}{alt_seg}"
+        return f"{anchor_aa}{anchor_idx}ins{anchor_aa}{alt_seg}"
 
     end_aa = start_aa + len(ref_seg) - 1
     if len(alt_seg) == 0:
         return f"{ref_seg}{end_aa}del"
     if len(alt_seg) > len(ref_seg):
-        return f"{ref_seg}{end_aa}{alt_seg}"
+        return f"{ref_seg}{end_aa}ins{alt_seg}"
     if len(alt_seg) < len(ref_seg):
         return f"{ref_seg}{end_aa}del{alt_seg}"
     return f"{ref_seg}{end_aa}{alt_seg}"

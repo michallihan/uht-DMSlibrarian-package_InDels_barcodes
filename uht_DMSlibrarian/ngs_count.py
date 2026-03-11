@@ -2,7 +2,7 @@
 """
 NGS pool counting via UMI-to-consensus exact matching (circular, both strands).
 
-- Streams paired-end reads per pool (R1/R2), extracts UMIs using probe and umi_loc
+- Streams reads per pool (paired-end R1/R2 or single-end), extracts UMIs
 - Builds an index of all possible UMI-length substrings from circular consensus
   sequences on both strands for fast lookup
 - On perfect UMI match, increments counts for that consensus' VCF variant rows
@@ -59,6 +59,101 @@ def read_fastq_sequences(path: str) -> Iterable[str]:
 def reverse_complement(seq: str) -> str:
     comp = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
     return seq.translate(comp)[::-1]
+
+
+def translate_dna_to_protein(dna_seq: str) -> str:
+    """Translate DNA to protein; pads with N to keep frame for partial codons."""
+    clean_seq = ''.join(c for c in dna_seq.upper() if c in 'ATCG')
+    if len(clean_seq) % 3 != 0:
+        clean_seq += 'N' * (3 - len(clean_seq) % 3)
+    try:
+        return str(Seq(clean_seq).translate())
+    except Exception:
+        return ""
+
+
+def get_amino_acid_position(dna_pos: int) -> int:
+    """Convert 1-based DNA position to 1-based amino acid position."""
+    return (dna_pos - 1) // 3 + 1
+
+
+def _variant_is_complex_indel(ref_nt: str, alt_nt: str) -> bool:
+    return len(ref_nt) != 1 or len(alt_nt) != 1
+
+
+def _variant_is_frameshifting(ref_nt: str, alt_nt: str) -> bool:
+    return (len(alt_nt) - len(ref_nt)) % 3 != 0
+
+
+def _protein_diff_segments(reference_protein: str, alt_protein: str):
+    """Return differing protein segments as (start_aa, ref_segment, alt_segment)."""
+    i = 0
+    min_len = min(len(reference_protein), len(alt_protein))
+    while i < min_len and reference_protein[i] == alt_protein[i]:
+        i += 1
+
+    if i == len(reference_protein) and i == len(alt_protein):
+        return None
+
+    j = 0
+    rem_ref = len(reference_protein) - i
+    rem_alt = len(alt_protein) - i
+    while j < rem_ref and j < rem_alt:
+        if reference_protein[len(reference_protein) - 1 - j] != alt_protein[len(alt_protein) - 1 - j]:
+            break
+        j += 1
+
+    ref_seg = reference_protein[i:len(reference_protein) - j if j > 0 else len(reference_protein)]
+    alt_seg = alt_protein[i:len(alt_protein) - j if j > 0 else len(alt_protein)]
+    return (i + 1, ref_seg, alt_seg)
+
+
+def format_inframe_indel_amino_acid(reference_protein: str, alt_protein: str) -> str:
+    """
+    Format in-frame indel-like protein change using compact notation:
+      - T241insAT
+      - S68insSP
+      - T241del
+      - AT241del
+      - AT241delG
+    """
+    diff = _protein_diff_segments(reference_protein, alt_protein)
+    if diff is None:
+        return ''
+    start_aa, ref_seg, alt_seg = diff
+
+    if len(ref_seg) == 0:
+        anchor_idx = start_aa - 1
+        if anchor_idx <= 0 or anchor_idx > len(reference_protein):
+            return f"ins{start_aa}{alt_seg}"
+        anchor_aa = reference_protein[anchor_idx - 1]
+        return f"{anchor_aa}{anchor_idx}ins{anchor_aa}{alt_seg}"
+
+    end_aa = start_aa + len(ref_seg) - 1
+    if len(alt_seg) == 0:
+        return f"{ref_seg}{end_aa}del"
+    if len(alt_seg) > len(ref_seg):
+        return f"{ref_seg}{end_aa}ins{alt_seg}"
+    if len(alt_seg) < len(ref_seg):
+        return f"{ref_seg}{end_aa}del{alt_seg}"
+    return f"{ref_seg}{end_aa}{alt_seg}"
+
+
+def apply_variants_to_reference(reference_seq: str, variants: List[Tuple[str, int, str, str]]) -> str:
+    """Apply VCF variants to reference sequence (supports substitutions/indels)."""
+    consensus = list(reference_seq)
+    sorted_variants = sorted(variants, key=lambda x: x[1], reverse=True)
+    for _chrom, pos, ref, alt in sorted_variants:
+        pos0 = pos - 1
+        if pos0 < 0 or pos0 >= len(consensus):
+            continue
+        ref_len = len(ref)
+        if ref_len == 0:
+            continue
+        current_ref = ''.join(consensus[pos0:pos0 + ref_len])
+        if current_ref == ref:
+            consensus[pos0:pos0 + ref_len] = list(alt)
+    return ''.join(consensus)
 
 
 def get_block_ranges(umi_len: int, max_mismatches: int) -> List[Tuple[int, int]]:
@@ -405,51 +500,35 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
         ref_id = vcf_ref_id if vcf_ref_id and vcf_ref_id in ref_sequences else default_ref_id
         ref = ref_sequences[ref_id]
 
-        # Convert to amino acid mutations - prevariant neess fall within codon
-        codons: Dict[int, List[Tuple[int, str, str]]] = {}
-        for chrom, pos, ref_allele, alt_allele in variants:
-            pos_0 = pos - 1  # 0-based
-            codon_pos = pos_0 // 3
-            if codon_pos not in codons:
-                codons[codon_pos] = []
-            codons[codon_pos].append((pos_0, ref_allele, alt_allele))
+        ref_dna = str(ref)
+        ref_protein = translate_dna_to_protein(ref_dna)
+        consensus_dna = apply_variants_to_reference(ref_dna, variants)
+        consensus_protein = translate_dna_to_protein(consensus_dna)
 
         aa_muts = []
-        for codon_pos in sorted(codons.keys()):
-            codon_start = codon_pos * 3
-            if codon_start + 3 > len(ref):
-                # Codon extends beyond reference, skip this codon
-                continue
-
-            wt_codon = str(ref[codon_start:codon_start + 3])
-            mut_codon = list(wt_codon)
-
-            # Apply all mutations in this codon
-            valid = True
-            for pos_0, ref_allele, alt_allele in codons[codon_pos]:
-                if len(ref_allele) != 1 or len(alt_allele) != 1:
-                    valid = False
-                    break
-                rel_pos = pos_0 - codon_start
-                if rel_pos < 3 and pos_0 < len(ref) and ref[pos_0] == ref_allele:
-                    mut_codon[rel_pos] = alt_allele
+        seen = set()
+        for chrom, pos, ref_allele, alt_allele in variants:
+            pos_aa = get_amino_acid_position(pos)
+            if _variant_is_complex_indel(ref_allele, alt_allele):
+                if _variant_is_frameshifting(ref_allele, alt_allele):
+                    label = f"frameshift_{pos_aa}"
                 else:
-                    valid = False
-                    break
-
-            if not valid:
-                # Indel/complex allele fallback: preserve position information explicitly.
-                aa_muts.append(f"INDEL{codon_pos + 1}")
+                    alt_single = apply_variants_to_reference(ref_dna, [(chrom, pos, ref_allele, alt_allele)])
+                    alt_single_protein = translate_dna_to_protein(alt_single)
+                    label = format_inframe_indel_amino_acid(ref_protein, alt_single_protein) or f"indel_{pos_aa}"
+                if label not in seen:
+                    aa_muts.append(label)
+                    seen.add(label)
                 continue
 
-            mut_codon_str = ''.join(mut_codon)
-            wt_aa = str(Seq(wt_codon).translate())
-            mut_aa = str(Seq(mut_codon_str).translate())
-
-            if wt_aa != mut_aa:
-                # Non-synonymous - record as amino acid
-                aa_muts.append(f"{wt_aa}{codon_pos + 1}{mut_aa}")
-            # Skip synonymous mutations (silent changes)
+            if pos_aa <= len(ref_protein) and pos_aa <= len(consensus_protein):
+                wt_aa = ref_protein[pos_aa - 1]
+                mut_aa = consensus_protein[pos_aa - 1]
+                if wt_aa != mut_aa:
+                    label = f"{wt_aa}{pos_aa}{mut_aa}"
+                    if label not in seen:
+                        aa_muts.append(label)
+                        seen.add(label)
 
         aa_muts_str = '+'.join(aa_muts) if aa_muts else 'WT'
         rows.append((name, muts_str, aa_muts_str, ref_id))
@@ -526,11 +605,30 @@ def find_r1_r2_pairs(folder: str) -> List[Tuple[str, str]]:
     return pairs
 
 
+
+
+def find_single_fastqs(folder: str) -> List[str]:
+    """Find single-end FASTQ files in a pool folder.
+
+    Excludes common PEAR artefacts and obvious R2 files.
+    """
+    files: List[str] = []
+    for fn in os.listdir(folder):
+        if not (fn.endswith('.fastq') or fn.endswith('.fastq.gz')):
+            continue
+        if '.assembled.' in fn or '.unassembled.' in fn or '.discarded.' in fn:
+            continue
+        if '_R2' in fn or 'R2.' in fn:
+            continue
+        files.append(os.path.join(folder, fn))
+    files.sort()
+    return files
+
 def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_fasta: str,
                   umi_len: int, umi_loc: str, output_csv: str, reference_fasta_or_manager,
                   left_ignore: int = 22, right_ignore: int = 24,
                   pear_min_overlap: int = 20, pear_yolo: bool = False,
-                  umi_mismatches: int = 0) -> bool:
+                  umi_mismatches: int = 0, reads: str = "paired") -> bool:
     """
     Run NGS pool counting.
 
@@ -549,6 +647,7 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
         pear_min_overlap: Minimum overlap length for PEAR read merging (default: 20)
         pear_yolo: If True, use maximally permissive PEAR settings (disables p-value test)
         umi_mismatches: Maximum mismatches allowed in UMI matching (default: 0)
+        reads: Read layout mode: "paired" or "single" (default: paired)
 
     Returns:
         True on success, False on failure
@@ -569,6 +668,9 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
             raise ValueError("umi_mismatches must be <= 5")
         if umi_mismatches >= umi_len:
             raise ValueError("umi_mismatches must be less than umi_len")
+
+        if reads not in {"paired", "single"}:
+            raise ValueError("reads must be one of: paired, single")
 
         print("Building UMI index (circular, both strands)...", flush=True)
         umi_index = build_umi_index(consensus, umi_len)
@@ -624,68 +726,136 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
         pool_name = pool_names[j]
         print(f"\nProcessing pool {j+1}/{len(pool_folders)}: {pool_name}")
         
-        # Find all R1/R2 pairs in this pool
-        pairs = find_r1_r2_pairs(pool)
-        if not pairs:
-            print(f"  WARNING: No R1/R2 pairs found, skipping")
-            continue
-        
-        print(f"  Found {len(pairs)} R1/R2 pair(s)")
-        
-        # Accumulate counts across all pairs in this pool
+        # Accumulate counts across files/pairs in this pool
         pool_read_count = 0
         pool_umi_extracted = 0
         pool_umi_matched = 0
-        
-        for pair_idx, (r1, r2) in enumerate(pairs):
-            pair_name = Path(r1).stem.replace('_R1', '').replace('R1', '')
-            if len(pairs) > 1:
-                print(f"  Processing pair {pair_idx+1}/{len(pairs)}: {Path(r1).name} / {Path(r2).name}")
-            else:
-                print(f"  R1: {Path(r1).name}")
-                print(f"  R2: {Path(r2).name}")
-            
-            # Prefer PEAR merging for robust overlap handling
-            # Use unique prefix for each pair to avoid conflicts
-            prefix = os.path.join(pool, f"{pool_name}_pair{pair_idx+1}")
-            assembled_fastq = prefix + '.assembled.fastq'
-            
-            # Check if PEAR output already exists
-            if os.path.exists(assembled_fastq):
-                print("    Using existing PEAR output...", flush=True)
-            else:
-                # Run PEAR if output doesn't exist
-                try:
-                    print("    Merging with PEAR...", flush=True)
-                    cmd = [
-                        'pear',
-                        '-f', r1,
-                        '-r', r2,
-                        '-o', prefix,
-                        '-q', '20',
-                        '-v', str(pear_min_overlap)
-                    ]
-                    if pear_yolo:
-                        cmd.extend(['-p', '1.0'])
-                        print("    (YOLO mode: p-value test disabled)", flush=True)
-                    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                    if not os.path.exists(assembled_fastq):
-                        print("    WARNING: PEAR did not produce assembled reads; falling back to on-the-fly merge")
+
+        if reads == "paired":
+            pairs = find_r1_r2_pairs(pool)
+            if not pairs:
+                print(f"  WARNING: No R1/R2 pairs found, skipping")
+                continue
+
+            print(f"  Found {len(pairs)} R1/R2 pair(s)")
+
+            for pair_idx, (r1, r2) in enumerate(pairs):
+                if len(pairs) > 1:
+                    print(f"  Processing pair {pair_idx+1}/{len(pairs)}: {Path(r1).name} / {Path(r2).name}")
+                else:
+                    print(f"  R1: {Path(r1).name}")
+                    print(f"  R2: {Path(r2).name}")
+
+                prefix = os.path.join(pool, f"{pool_name}_pair{pair_idx+1}")
+                assembled_fastq = prefix + '.assembled.fastq'
+
+                if os.path.exists(assembled_fastq):
+                    print("    Using existing PEAR output...", flush=True)
+                else:
+                    try:
+                        print("    Merging with PEAR...", flush=True)
+                        cmd = [
+                            'pear',
+                            '-f', r1,
+                            '-r', r2,
+                            '-o', prefix,
+                            '-q', '20',
+                            '-v', str(pear_min_overlap)
+                        ]
+                        if pear_yolo:
+                            cmd.extend(['-p', '1.0'])
+                            print("    (YOLO mode: p-value test disabled)", flush=True)
+                        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        if not os.path.exists(assembled_fastq):
+                            print("    WARNING: PEAR did not produce assembled reads; falling back to on-the-fly merge")
+                            assembled_fastq = ''
+                    except Exception as e:
+                        print(f"    WARNING: PEAR merge failed ({e}); falling back to on-the-fly merge")
                         assembled_fastq = ''
-                except Exception as e:
-                    print(f"    WARNING: PEAR merge failed ({e}); falling back to on-the-fly merge")
-                    assembled_fastq = ''
 
-            read_count = 0
-            umi_extracted = 0
-            umi_matched = 0
+                read_count = 0
+                umi_extracted = 0
+                umi_matched = 0
 
-            if assembled_fastq:
-                print("    Scanning assembled reads for UMI matches...", flush=True)
-                for seq in read_fastq_sequences(assembled_fastq):
+                if assembled_fastq:
+                    print("    Scanning assembled reads for UMI matches...", flush=True)
+                    for seq in read_fastq_sequences(assembled_fastq):
+                        read_count += 1
+                        if read_count % 100000 == 0:
+                            print(f"    Processed {read_count:,} merged reads, extracted {umi_extracted}, matched {umi_matched}", end='\r')
+                        umi = extract_umi_from_assembled(seq, umi_len, left_ignore, right_ignore)
+                        if not umi:
+                            continue
+                        umi_extracted += 1
+                        cons_name = umi_index.get(umi)
+                        if not cons_name and umi_mismatches > 0:
+                            idx = find_umi_with_mismatches(umi, umi_list, block_index, block_ranges, umi_mismatches)
+                            if idx is not None:
+                                cons_name = cons_list[idx]
+                        if not cons_name:
+                            continue
+                        umi_matched += 1
+                        idxs = per_consensus.get(cons_name, [])
+                        for i in idxs:
+                            counts[i][j] += 1
+                        if cons_name in hap_index:
+                            hap_counts[hap_index[cons_name]][j] += 1
+                else:
+                    print("    Merging reads on-the-fly...", flush=True)
+                    for s1, s2 in zip(read_fastq_sequences(r1), read_fastq_sequences(r2)):
+                        read_count += 1
+                        if read_count % 100000 == 0:
+                            print(f"    Processed {read_count:,} reads, extracted {umi_extracted}, matched {umi_matched}", end='\r')
+                        merged = merge_trimmed_internal(s1, s2, left_ignore, right_ignore)
+                        if not merged:
+                            continue
+                        umi = extract_umi_from_assembled(merged, umi_len, left_ignore, right_ignore)
+                        if not umi:
+                            continue
+                        umi_extracted += 1
+                        cons_name = umi_index.get(umi)
+                        if not cons_name and umi_mismatches > 0:
+                            idx = find_umi_with_mismatches(umi, umi_list, block_index, block_ranges, umi_mismatches)
+                            if idx is not None:
+                                cons_name = cons_list[idx]
+                        if not cons_name:
+                            continue
+                        umi_matched += 1
+                        idxs = per_consensus.get(cons_name, [])
+                        for i in idxs:
+                            counts[i][j] += 1
+                        if cons_name in hap_index:
+                            hap_counts[hap_index[cons_name]][j] += 1
+
+                pool_read_count += read_count
+                pool_umi_extracted += umi_extracted
+                pool_umi_matched += umi_matched
+
+                if len(pairs) > 1:
+                    print(f"\n    Pair {pair_idx+1} summary: {read_count:,} reads, {umi_extracted:,} UMIs extracted, {umi_matched:,} matched")
+        else:
+            single_files = find_single_fastqs(pool)
+            if not single_files:
+                print(f"  WARNING: No single-end FASTQ files found, skipping")
+                continue
+
+            print(f"  Found {len(single_files)} single-end FASTQ file(s)")
+
+            for file_idx, fq in enumerate(single_files):
+                if len(single_files) > 1:
+                    print(f"  Processing file {file_idx+1}/{len(single_files)}: {Path(fq).name}")
+                else:
+                    print(f"  FASTQ: {Path(fq).name}")
+
+                read_count = 0
+                umi_extracted = 0
+                umi_matched = 0
+
+                print("    Scanning single-end reads for UMI matches...", flush=True)
+                for seq in read_fastq_sequences(fq):
                     read_count += 1
                     if read_count % 100000 == 0:
-                        print(f"    Processed {read_count:,} merged reads, extracted {umi_extracted}, matched {umi_matched}", end='\r')
+                        print(f"    Processed {read_count:,} reads, extracted {umi_extracted}, matched {umi_matched}", end='\r')
                     umi = extract_umi_from_assembled(seq, umi_len, left_ignore, right_ignore)
                     if not umi:
                         continue
@@ -703,42 +873,13 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                         counts[i][j] += 1
                     if cons_name in hap_index:
                         hap_counts[hap_index[cons_name]][j] += 1
-            else:
-                # Fallback: stream paired reads and merge on the fly
-                print("    Merging reads on-the-fly...", flush=True)
-                for s1, s2 in zip(read_fastq_sequences(r1), read_fastq_sequences(r2)):
-                    read_count += 1
-                    if read_count % 100000 == 0:
-                        print(f"    Processed {read_count:,} reads, extracted {umi_extracted}, matched {umi_matched}", end='\r')
-                    # Merge, trim and extract from merged
-                    merged = merge_trimmed_internal(s1, s2, left_ignore, right_ignore)
-                    if not merged:
-                        continue
-                    umi = extract_umi_from_assembled(merged, umi_len, left_ignore, right_ignore)
-                    if not umi:
-                        continue
-                    umi_extracted += 1
-                    cons_name = umi_index.get(umi)
-                    if not cons_name and umi_mismatches > 0:
-                        idx = find_umi_with_mismatches(umi, umi_list, block_index, block_ranges, umi_mismatches)
-                        if idx is not None:
-                            cons_name = cons_list[idx]
-                    if not cons_name:
-                        continue
-                    umi_matched += 1
-                    idxs = per_consensus.get(cons_name, [])
-                    for i in idxs:
-                        counts[i][j] += 1
-                    if cons_name in hap_index:
-                        hap_counts[hap_index[cons_name]][j] += 1
-            
-            pool_read_count += read_count
-            pool_umi_extracted += umi_extracted
-            pool_umi_matched += umi_matched
-            
-            if len(pairs) > 1:
-                print(f"\n    Pair {pair_idx+1} summary: {read_count:,} reads, {umi_extracted:,} UMIs extracted, {umi_matched:,} matched")
 
+                pool_read_count += read_count
+                pool_umi_extracted += umi_extracted
+                pool_umi_matched += umi_matched
+
+                if len(single_files) > 1:
+                    print(f"\n    File {file_idx+1} summary: {read_count:,} reads, {umi_extracted:,} UMIs extracted, {umi_matched:,} matched")
         print(f"\n  Pool {pool_name} total: {pool_read_count:,} reads, {pool_umi_extracted:,} UMIs extracted, {pool_umi_matched:,} matched to consensus")
         metrics["pools"].append(
             {
@@ -826,9 +967,10 @@ if __name__ == '__main__':
     ap.add_argument('--umi_len', type=int, required=True)
     ap.add_argument('--umi_loc', choices=['up','down'], required=True)
     ap.add_argument('--reference', required=True, help='Reference FASTA file for amino acid mapping')
+    ap.add_argument('--reads', choices=['paired','single'], default='paired', help='Read layout: paired or single (default: paired)')
     ap.add_argument('--umi_mismatches', type=int, default=0, help='Max UMI mismatches allowed (default: 0)')
     ap.add_argument('--output', required=True)
     a = ap.parse_args()
     ok = run_ngs_count(a.pools_dir, a.consensus_dir, a.variants_dir, a.probe, a.umi_len, a.umi_loc, a.output, a.reference,
-                       umi_mismatches=a.umi_mismatches)
+                       umi_mismatches=a.umi_mismatches, reads=a.reads)
     sys.exit(0 if ok else 1)
