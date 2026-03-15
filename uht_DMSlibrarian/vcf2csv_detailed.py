@@ -134,6 +134,82 @@ def get_codon_at_position(dna_seq: str, aa_pos: int) -> str:
         return dna_seq[start:start + 3]
     return "XXX"
 
+def translate_codon(codon: str) -> str:
+    """Translate a single codon to one-letter amino acid; returns X if invalid."""
+    if not codon or len(codon) != 3 or any(c not in 'ATCG' for c in codon.upper()):
+        return 'X'
+    try:
+        return str(Seq(codon.upper()).translate())[0]
+    except Exception:
+        return 'X'
+
+
+def build_ref_to_consensus_map(reference_seq: str, variants: List[dict]) -> Dict[int, Optional[int]]:
+    """
+    Build 1-based mapping from reference DNA positions to consensus DNA positions.
+    Deleted reference positions map to None.
+    """
+    ref_len = len(reference_seq)
+    ref_to_cons: Dict[int, Optional[int]] = {}
+
+    ref_pos = 1
+    cons_pos = 1
+    sorted_vars = sorted(variants, key=lambda v: int(v['pos']))
+
+    for v in sorted_vars:
+        pos = int(v['pos'])
+        ref_nt = v['ref']
+        alt_nt = v['alt']
+        ref_nt_len = len(ref_nt)
+        alt_nt_len = len(alt_nt)
+
+        # Copy unchanged region before this variant.
+        while ref_pos < pos and ref_pos <= ref_len:
+            ref_to_cons[ref_pos] = cons_pos
+            ref_pos += 1
+            cons_pos += 1
+
+        # Overlapping/out-of-order variants: skip remapping this record.
+        if pos < ref_pos:
+            continue
+
+        shared = min(ref_nt_len, alt_nt_len)
+
+        # Positions represented on both sides.
+        for i in range(shared):
+            rp = ref_pos + i
+            if rp <= ref_len:
+                ref_to_cons[rp] = cons_pos + i
+
+        # Deleted reference positions.
+        for i in range(shared, ref_nt_len):
+            rp = ref_pos + i
+            if rp <= ref_len:
+                ref_to_cons[rp] = None
+
+        ref_pos += ref_nt_len
+        cons_pos += alt_nt_len
+
+    # Copy trailing unchanged region.
+    while ref_pos <= ref_len:
+        ref_to_cons[ref_pos] = cons_pos
+        ref_pos += 1
+        cons_pos += 1
+
+    return ref_to_cons
+
+
+def get_consensus_codon_for_reference_aa(consensus_dna: str, ref_to_cons_map: Dict[int, Optional[int]], aa_pos: int) -> str:
+    """Return the consensus codon corresponding to a reference AA position."""
+    start = (aa_pos - 1) * 3 + 1
+    nts = []
+    for rp in (start, start + 1, start + 2):
+        cp = ref_to_cons_map.get(rp)
+        if cp is None or cp < 1 or cp > len(consensus_dna):
+            return ''
+        nts.append(consensus_dna[cp - 1])
+    return ''.join(nts)
+
 def translate_dna_to_protein(dna_seq):
     """Translate DNA sequence to protein sequence."""
     try:
@@ -259,12 +335,14 @@ def parse_vcf_combined_streaming(vcf_file):
     Parse the combined VCF file and group variants by cluster using streaming approach.
 
     Returns:
-        Tuple of (cluster_variants dict, cluster_reference_ids dict)
+        Tuple of (cluster_variants dict, cluster_reference_ids dict, cluster_barcode_ids dict)
         - cluster_variants: {cluster_name: [{'pos': int, 'ref': str, 'alt': str}, ...]}
         - cluster_reference_ids: {cluster_name: reference_id or None}
+        - cluster_barcode_ids: {cluster_name: barcode_id or None}
     """
     cluster_variants = defaultdict(list)
     cluster_reference_ids = {}  # cluster_name -> reference_id
+    cluster_barcode_ids = {}   # cluster_name -> barcode_id
 
     # First pass: count total lines for progress bar
     print("Counting variants for progress bar...")
@@ -295,15 +373,18 @@ def parse_vcf_combined_streaming(vcf_file):
             alt = parts[4]
             info = parts[7]
 
-            # Extract cluster name, reference ID, and WT flag from INFO field
+            # Extract cluster name, reference ID, barcode ID, and WT flag from INFO field
             cluster_name = None
             reference_id = None
+            barcode_id = None
             is_wt = False
             for info_item in info.split(';'):
                 if info_item.startswith('CLUSTER='):
                     cluster_name = info_item.split('=')[1]
                 elif info_item.startswith('REFERENCE_ID='):
                     reference_id = info_item.split('=')[1]
+                elif info_item.startswith('BARCODE_ID='):
+                    barcode_id = info_item.split('=')[1]
                 elif info_item == 'WT=true':
                     is_wt = True
 
@@ -315,6 +396,8 @@ def parse_vcf_combined_streaming(vcf_file):
                         cluster_variants[cluster_name] = []
                     if reference_id:
                         cluster_reference_ids[cluster_name] = reference_id
+                    if barcode_id:
+                        cluster_barcode_ids[cluster_name] = barcode_id
                 else:
                     # Normal variant entry
                     cluster_variants[cluster_name].append({
@@ -325,6 +408,8 @@ def parse_vcf_combined_streaming(vcf_file):
                     # Store reference ID for this cluster (should be same for all variants in cluster)
                     if reference_id and cluster_name not in cluster_reference_ids:
                         cluster_reference_ids[cluster_name] = reference_id
+                    if barcode_id and cluster_name not in cluster_barcode_ids:
+                        cluster_barcode_ids[cluster_name] = barcode_id
 
             # Progress reporting
             processed += 1
@@ -384,7 +469,7 @@ def parse_vcf_combined_streaming(vcf_file):
         for ref_id, count in sorted(ref_counts.items()):
             print(f"  {ref_id}: {count:,} clusters")
 
-    return cluster_variants, cluster_reference_ids
+    return cluster_variants, cluster_reference_ids, cluster_barcode_ids
 
 def apply_variants_to_reference(reference_seq, variants):
     """Apply variants to reference sequence to create consensus."""
@@ -485,7 +570,7 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
             print(f"  {warning}")
 
     # Parse VCF and group variants by cluster using streaming
-    cluster_variants, cluster_reference_ids = parse_vcf_combined_streaming(vcf_file)
+    cluster_variants, cluster_reference_ids, cluster_barcode_ids = parse_vcf_combined_streaming(vcf_file)
 
     # Process clusters with progress bar
     total_clusters = len(cluster_variants)
@@ -496,7 +581,7 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
 
     # Prepare CSV output with streaming
     with open(output_csv, 'w', newline='') as csvfile:
-        fieldnames = ['name', 'reference_id', 'reference_length', 'consensus_protein',
+        fieldnames = ['name', 'reference_id', 'barcode_id', 'reference_length', 'consensus_protein',
                       'mutations', 'mutation_count', 'dna_mutations', 'dna_variant_count',
                       'synonymous_count', 'hamming_distance', 'event_distance', 'premature_stop', 'stop_position',
                       'indelsyn', 'indel_frameshifting', 'consensus_dna']
@@ -510,6 +595,7 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
         for cluster_name, variants in cluster_variants.items():
             # Determine which reference to use for this cluster
             cluster_ref_id = cluster_reference_ids.get(cluster_name, default_ref_id)
+            cluster_barcode_id = cluster_barcode_ids.get(cluster_name, '')
 
             # Check if reference exists
             if cluster_ref_id not in ref_sequences:
@@ -524,6 +610,7 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
 
             # Translate consensus to protein
             consensus_protein = translate_dna_to_protein(consensus_dna)
+            ref_to_cons_map = build_ref_to_consensus_map(reference_seq, variants)
 
             # Format mutations in amino acid notation and track DNA mutations
             mutations_aa = []
@@ -562,11 +649,11 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
                     continue
                 mutations_dna.append(f"{ref_nt}{pos_dna}{alt_nt}")
 
-                # Get the amino acid at this position in reference
-                ref_aa = reference_protein[pos_aa - 1] if pos_aa <= len(reference_protein) else 'X'
-
-                # Get the amino acid at this position in consensus
-                alt_aa = consensus_protein[pos_aa - 1] if pos_aa <= len(consensus_protein) else 'X'
+                # Compare reference codon to mapped consensus codon at this reference AA position.
+                ref_codon = get_codon_at_position(reference_seq, pos_aa)
+                alt_codon = get_consensus_codon_for_reference_aa(consensus_dna, ref_to_cons_map, pos_aa)
+                ref_aa = translate_codon(ref_codon)
+                alt_aa = translate_codon(alt_codon)
 
                 if ref_aa != alt_aa:
                     mutation_str = format_mutation_amino_acid(ref_aa, pos_aa, alt_aa)
@@ -596,6 +683,7 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
             writer.writerow({
                 'name': cluster_name,
                 'reference_id': cluster_ref_id,
+                'barcode_id': cluster_barcode_id,
                 'reference_length': len(reference_protein),
                 'consensus_protein': consensus_protein,
                 'mutations': '+'.join(mutations_aa) if mutations_aa else 'WT',
@@ -719,7 +807,7 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
         ref_proteins = {default_ref_id: translate_dna_to_protein(reference_seq)}
 
     # Parse VCF - reuse the streaming parser
-    cluster_variants, cluster_reference_ids = parse_vcf_combined_streaming(vcf_file)
+    cluster_variants, cluster_reference_ids, cluster_barcode_ids = parse_vcf_combined_streaming(vcf_file)
 
     total_clusters = len(cluster_variants)
     print(f"\nGenerating demultiplexed mutation table...")
@@ -727,7 +815,7 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
     # Prepare CSV output
     with open(output_csv, 'w', newline='') as csvfile:
         fieldnames = [
-            'cluster_name', 'reference_id', 'reference_length',
+            'cluster_name', 'reference_id', 'barcode_id', 'reference_length',
             'aa_position', 'ref_aa', 'alt_aa', 'mutation',
             'dna_position', 'ref_nt', 'alt_nt', 'dna_mutation',
             'codon_position', 'ref_codon', 'alt_codon',
@@ -741,6 +829,7 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
 
         for cluster_name, variants in cluster_variants.items():
             cluster_ref_id = cluster_reference_ids.get(cluster_name, default_ref_id)
+            cluster_barcode_id = cluster_barcode_ids.get(cluster_name, '')
             reference_seq = ref_sequences.get(cluster_ref_id, ref_sequences[default_ref_id])
             reference_protein = ref_proteins.get(cluster_ref_id, ref_proteins[default_ref_id])
 
@@ -750,6 +839,7 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                 writer.writerow({
                     'cluster_name': cluster_name,
                     'reference_id': cluster_ref_id,
+                    'barcode_id': cluster_barcode_id,
                     'reference_length': len(reference_protein),
                     'aa_position': '',
                     'ref_aa': '',
@@ -771,6 +861,7 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
             # Apply variants to get consensus
             consensus_dna = apply_variants_to_reference(reference_seq, variants)
             consensus_protein = translate_dna_to_protein(consensus_dna)
+            ref_to_cons_map = build_ref_to_consensus_map(reference_seq, variants)
 
             # Track which AA positions we've already written (to handle multiple DNA changes in same codon)
             aa_positions_written = set()
@@ -798,6 +889,7 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                     writer.writerow({
                         'cluster_name': cluster_name,
                         'reference_id': cluster_ref_id,
+                        'barcode_id': cluster_barcode_id,
                         'reference_length': len(reference_protein),
                         'aa_position': pos_aa,
                         'ref_aa': '',
@@ -817,13 +909,13 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                     total_mutations += 1
                     continue
 
-                # Get amino acids
-                ref_aa = reference_protein[pos_aa - 1] if pos_aa <= len(reference_protein) else 'X'
-                alt_aa = consensus_protein[pos_aa - 1] if pos_aa <= len(consensus_protein) else 'X'
-
-                # Get codons
+                # Get codons at this reference AA position (mapped to consensus coordinates).
                 ref_codon = get_codon_at_position(reference_seq, pos_aa)
-                alt_codon = get_codon_at_position(consensus_dna, pos_aa)
+                alt_codon = get_consensus_codon_for_reference_aa(consensus_dna, ref_to_cons_map, pos_aa)
+
+                # Get amino acids
+                ref_aa = translate_codon(ref_codon)
+                alt_aa = translate_codon(alt_codon)
 
                 # Determine mutation type
                 is_synonymous = (ref_aa == alt_aa)
@@ -848,6 +940,7 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                 writer.writerow({
                     'cluster_name': cluster_name,
                     'reference_id': cluster_ref_id,
+                    'barcode_id': cluster_barcode_id,
                     'reference_length': len(reference_protein),
                     'aa_position': pos_aa,
                     'ref_aa': ref_aa,

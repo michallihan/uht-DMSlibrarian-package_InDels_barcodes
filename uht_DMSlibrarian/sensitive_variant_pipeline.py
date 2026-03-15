@@ -26,9 +26,90 @@ except ImportError:
     ReferenceManager = None
 
 
+def _reverse_complement(seq: str) -> str:
+    comp = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
+    return seq.translate(comp)[::-1]
+
+
+def _has_approx_subsequence(sequence: str, query: str, max_mismatches: int) -> bool:
+    """Return True if query matches any same-length window in sequence with <= max_mismatches."""
+    qlen = len(query)
+    slen = len(sequence)
+    if qlen == 0 or slen < qlen:
+        return False
+    if max_mismatches <= 0:
+        return query in sequence
+
+    max_mismatches = int(max_mismatches)
+    for i in range(slen - qlen + 1):
+        mismatches = 0
+        window = sequence[i:i + qlen]
+        for a, b in zip(window, query):
+            if a != b:
+                mismatches += 1
+                if mismatches > max_mismatches:
+                    break
+        if mismatches <= max_mismatches:
+            return True
+    return False
+
+
+def load_barcodes_fasta(barcodes_fasta: str) -> dict:
+    barcodes = {}
+    current_label = None
+    chunks = []
+    with open(barcodes_fasta, 'r') as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith('>'):
+                if current_label and chunks:
+                    barcodes[current_label] = ''.join(chunks).upper().replace('U', 'T')
+                current_label = line[1:].split()[0]
+                chunks = []
+            else:
+                chunks.append(line)
+    if current_label and chunks:
+        barcodes[current_label] = ''.join(chunks).upper().replace('U', 'T')
+    return {k: v for k, v in barcodes.items() if v}
+
+
+def detect_barcode_id_in_consensus(
+    consensus_file: str,
+    barcode_sequences: dict,
+    barcode_mismatches: int = 0
+) -> Optional[str]:
+    if not barcode_sequences:
+        return None
+
+    seq_parts = []
+    with open(consensus_file, 'r') as fh:
+        for line in fh:
+            if line.startswith('>'):
+                continue
+            seq_parts.append(line.strip())
+    consensus_seq = ''.join(seq_parts).upper().replace('U', 'T')
+    if not consensus_seq:
+        return None
+
+    matches = []
+    max_mismatches = max(0, int(barcode_mismatches))
+    for label, bc in barcode_sequences.items():
+        rc = _reverse_complement(bc)
+        if (_has_approx_subsequence(consensus_seq, bc, max_mismatches) or
+                _has_approx_subsequence(consensus_seq, rc, max_mismatches)):
+            matches.append(label)
+
+    if not matches:
+        return None
+    return sorted(set(matches))[0]
+
+
 def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
                               reference_id: Optional[str] = None,
-                              include_indels: bool = False):
+                              include_indels: bool = False,
+                              barcode_id: Optional[str] = None):
     """
     Extract all variants from SAM alignment and create VCF.
 
@@ -189,6 +270,7 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
         f.write("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth\">\n")
         f.write("##INFO=<ID=AD,Number=R,Type=Integer,Description=\"Allelic Depth\">\n")
         f.write("##INFO=<ID=REFERENCE_ID,Number=1,Type=String,Description=\"Reference template ID\">\n")
+        f.write("##INFO=<ID=BARCODE_ID,Number=1,Type=String,Description=\"Barcode label ID\">\n")
         f.write("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n")
         f.write("##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic Depth\">\n")
         f.write("##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth\">\n")
@@ -199,6 +281,8 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
             info_field = "DP=1"
             if reference_id:
                 info_field += f";REFERENCE_ID={reference_id}"
+            if barcode_id:
+                info_field += f";BARCODE_ID={barcode_id}"
             f.write(f"{var['chr']}\t{var['pos']}\t.\t{var['ref']}\t{var['alt']}\t"
                    f"{var['qual']}\tPASS\t{info_field}\tGT:AD:DP\t1/1:0,1:1\n")
     
@@ -208,7 +292,8 @@ def align_and_call_variants_sensitive(
     consensus_file,
     reference_file_or_manager,
     output_dir,
-    include_indels: bool = False
+    include_indels: bool = False,
+    barcode_id: Optional[str] = None,
 ):
     """
     Align consensus to reference and call ALL variants using sensitive method.
@@ -272,7 +357,12 @@ def align_and_call_variants_sensitive(
 
                 # Step 2: Extract variants - pass reference sequence and ID directly
                 variant_count = extract_variants_from_sam(
-                    sam_file, ref_seq, vcf_file, reference_id=best_ref_id, include_indels=include_indels
+                    sam_file,
+                    ref_seq,
+                    vcf_file,
+                    reference_id=best_ref_id,
+                    include_indels=include_indels,
+                    barcode_id=barcode_id,
                 )
 
                 # Clean up intermediate files
@@ -285,7 +375,7 @@ def align_and_call_variants_sensitive(
 
             if variant_count == 0:
                 # Still write a minimal VCF with reference info for WT
-                _write_empty_vcf_with_ref(vcf_file, best_ref_id)
+                _write_empty_vcf_with_ref(vcf_file, best_ref_id, barcode_id=barcode_id)
                 return vcf_file
 
             return vcf_file
@@ -312,7 +402,11 @@ def align_and_call_variants_sensitive(
 
             # Step 2: Extract variants directly from SAM
             variant_count = extract_variants_from_sam(
-                sam_file, reference_file, vcf_file, include_indels=include_indels
+                sam_file,
+                reference_file,
+                vcf_file,
+                include_indels=include_indels,
+                barcode_id=barcode_id,
             )
 
             # Clean up intermediate files
@@ -327,31 +421,47 @@ def align_and_call_variants_sensitive(
         return f"Error processing {consensus_name}: {str(e)}"
 
 
-def _write_empty_vcf_with_ref(vcf_file: str, reference_id: str) -> None:
-    """Write a minimal VCF file with reference info for WT consensus (no variants)."""
+def _write_empty_vcf_with_ref(vcf_file: str, reference_id: str, barcode_id: Optional[str] = None) -> None:
+    """Write a minimal VCF file with reference/barcode info for WT consensus (no variants)."""
     with open(vcf_file, 'w') as f:
         f.write("##fileformat=VCFv4.2\n")
         f.write(f"##reference={reference_id}\n")
         f.write("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth\">\n")
         f.write("##INFO=<ID=REFERENCE_ID,Number=1,Type=String,Description=\"Reference template ID\">\n")
+        f.write("##INFO=<ID=BARCODE_ID,Number=1,Type=String,Description=\"Barcode label ID\">\n")
         f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n")
         # Write a single placeholder entry marking this as WT for this reference
         # Using position 0 as a marker (will be filtered out in downstream processing)
-        f.write(f"{reference_id}\t0\t.\t.\t.\t.\tWT\tREFERENCE_ID={reference_id}\t.\t.\n")
+        info = f"REFERENCE_ID={reference_id}"
+        if barcode_id:
+            info += f";BARCODE_ID={barcode_id}"
+        f.write(f"{reference_id}\t0\t.\t.\t.\t.\tWT\t{info}\t.\t.\n")
 
 def process_consensus_file_sensitive(
     consensus_file,
     reference_file,
     output_dir,
-    include_indels: bool = False
+    include_indels: bool = False,
+    barcode_sequences: Optional[dict] = None,
+    barcode_mismatches: int = 0,
 ):
     """Process a single consensus file to generate VCF using sensitive method."""
     consensus_name = Path(consensus_file).stem
     
     try:
+        barcode_id = detect_barcode_id_in_consensus(
+            consensus_file,
+            barcode_sequences or {},
+            barcode_mismatches=barcode_mismatches
+        )
+
         # Align and call variants
         vcf_result = align_and_call_variants_sensitive(
-            consensus_file, reference_file, output_dir, include_indels=include_indels
+            consensus_file,
+            reference_file,
+            output_dir,
+            include_indels=include_indels,
+            barcode_id=barcode_id,
         )
         
         if isinstance(vcf_result, str) and vcf_result.endswith('.vcf'):
@@ -391,6 +501,7 @@ def combine_vcf_files(vcf_dir, output_vcf):
             outfile.write("##INFO=<ID=CLUSTER,Number=1,Type=String,Description=\"Cluster ID\">\n")
             outfile.write("##INFO=<ID=VARIANT_COUNT,Number=1,Type=Integer,Description=\"Number of variants in this consensus\">\n")
             outfile.write("##INFO=<ID=REFERENCE_ID,Number=1,Type=String,Description=\"Reference template ID\">\n")
+            outfile.write("##INFO=<ID=BARCODE_ID,Number=1,Type=String,Description=\"Barcode label ID\">\n")
             outfile.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
 
             # Process each VCF file
@@ -400,6 +511,7 @@ def combine_vcf_files(vcf_dir, output_vcf):
                 try:
                     # Read VCF file and extract variants and reference ID
                     reference_id = None
+                    barcode_id = None
                     variants = []
                     is_wt = False
 
@@ -419,6 +531,8 @@ def combine_vcf_files(vcf_dir, output_vcf):
                                         for info_item in parts[7].split(';'):
                                             if info_item.startswith('REFERENCE_ID='):
                                                 reference_id = info_item.split('=')[1]
+                                            elif info_item.startswith('BARCODE_ID='):
+                                                barcode_id = info_item.split('=')[1]
                                         is_wt = True
                                         continue
 
@@ -442,6 +556,8 @@ def combine_vcf_files(vcf_dir, output_vcf):
                     # so the analysis stage knows about this cluster and its reference
                     if not variants and is_wt and reference_id:
                         wt_info = f"CLUSTER={cluster_name};REFERENCE_ID={reference_id};WT=true"
+                        if barcode_id:
+                            wt_info += f";BARCODE_ID={barcode_id}"
                         outfile.write(f"{reference_id}\t0\t.\t.\t.\t.\tWT\t{wt_info}\n")
 
                 except Exception as e:

@@ -391,6 +391,8 @@ def run_variant_calling(args, ref_manager=None):
     max_workers = args.max_workers
     memory_monitor = getattr(args, 'memory_monitor', False)
     include_indels = getattr(args, 'include_indels', False)
+    barcodes_fasta = getattr(args, 'barcodes', None)
+    barcode_mismatches = max(0, int(getattr(args, 'barcode_mismatches', 0)))
 
     # Import memory monitoring functions
     from .simple_consensus_pipeline import (
@@ -426,6 +428,16 @@ def run_variant_calling(args, ref_manager=None):
 
     print(f"Output directory: {output_dir}")
     print(f"Combined VCF: {combined_vcf}")
+
+    barcode_sequences = {}
+    if barcodes_fasta:
+        if not os.path.exists(barcodes_fasta):
+            print(f"ERROR: Barcode FASTA not found: {barcodes_fasta}")
+            return False
+        barcode_sequences = sensitive_variant_pipeline.load_barcodes_fasta(barcodes_fasta)
+        print(f"Barcode matching: ENABLED ({len(barcode_sequences)} labels), mismatches <= {barcode_mismatches}")
+    else:
+        print("Barcode matching: DISABLED")
 
     # Memory status
     if use_memory_monitor:
@@ -563,7 +575,7 @@ def run_variant_calling(args, ref_manager=None):
             futures = {
                 executor.submit(
                     sensitive_variant_pipeline.process_consensus_file_sensitive,
-                    cf, reference_for_calling, output_dir, include_indels
+                    cf, reference_for_calling, output_dir, include_indels, barcode_sequences, barcode_mismatches
                 ): cf
                 for cf in batch_files
             }
@@ -936,6 +948,8 @@ def run_full_pipeline(args):
         max_workers=args.max_workers,
         memory_monitor=getattr(args, 'memory_monitor', False),
         include_indels=getattr(args, 'include_indels', False),
+        barcodes=getattr(args, 'barcodes', None),
+        barcode_mismatches=getattr(args, 'barcode_mismatches', 0),
     )
 
     # Pass ReferenceManager for multi-reference support
@@ -1044,6 +1058,8 @@ Examples:
     all_parser.add_argument('--report', help='Path to output report file. Generates a summary report with execution time, parameters, and statistics.')
     all_parser.add_argument('--memory_monitor', action='store_true', help='Enable memory monitoring during consensus generation and variant calling (requires psutil)')
     all_parser.add_argument('--include_indels', action='store_true', help='Include insertion/deletion variants during variant calling (default: disabled)')
+    all_parser.add_argument('--barcodes', type=str, default=None, help='Optional barcode FASTA file (headers are barcode labels)')
+    all_parser.add_argument('--barcode_mismatches', type=int, default=0, help='Maximum mismatches allowed for barcode matching (default: 0)')
     
     # Individual step commands
     extract_parser = subparsers.add_parser('extract', help='Extract UMIs from raw reads')
@@ -1081,6 +1097,8 @@ Examples:
     variant_parser.add_argument('--max_workers', type=int, default=4, help='Max parallel workers (default: 4)')
     variant_parser.add_argument('--memory_monitor', action='store_true', help='Enable memory monitoring (requires psutil)')
     variant_parser.add_argument('--include_indels', action='store_true', help='Include insertion/deletion variants during variant calling (default: disabled)')
+    variant_parser.add_argument('--barcodes', type=str, default=None, help='Optional barcode FASTA file (headers are barcode labels)')
+    variant_parser.add_argument('--barcode_mismatches', type=int, default=0, help='Maximum mismatches allowed for barcode matching (default: 0)')
     
     analyze_parser = subparsers.add_parser('analyze', help='Analyze variants and generate detailed CSV')
     analyze_parser.add_argument('--input_vcf', required=True, help='Input combined VCF file')

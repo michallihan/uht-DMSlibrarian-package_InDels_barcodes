@@ -81,6 +81,8 @@ conda install -c bioconda cd-hit abpoa minimap2 bcftools
 - `--max_workers` (default: 4): Number of parallel workers for consensus generation and variant calling. Increase for faster processing if you have more CPU cores available.
 - `--memory_monitor`: Enable memory monitoring during consensus generation and variant calling. When enabled, the pipeline will dynamically adjust worker count and batch sizes based on system memory pressure, pause when memory is critically high, and display memory usage in progress output. Requires `psutil` package (`pip install psutil`). Disabled by default.
 - `--include_indels`: Include insertion/deletion variants during variant calling (default: disabled, SNP-only).
+- `--barcodes` (optional): FASTA of expected barcode sequences. Sequence headers are used as barcode labels; matching label is written as `BARCODE_ID` in VCF INFO.
+- `--barcode_mismatches` (default: 0): Maximum number of mismatches allowed when matching barcodes to consensus sequences (applies in both forward and reverse-complement directions).
 
 **Reporting:**
 - `--report` (optional): Path to output report file. If provided, generates a comprehensive summary report including execution time, input parameters, pipeline statistics (UMIs extracted, clusters generated, consensus sequences, variants called), and output file locations. Should be a .txt file, not a directory.
@@ -353,8 +355,8 @@ The pipeline generates:
 - `UMIclusterfull_fast/`: Cluster files (cluster_1.fasta, cluster_2.fasta, ...)
 - `consensus_results/`: Consensus sequences per cluster
 - `variant_results/`: Individual VCF files per cluster
-- `combined_variants.vcf`: Combined variant calls
-- `detailed_mutations.csv`: Detailed analysis with columns: `name`, `reference_id`, `consensus_sequence`, `mutations`, `hamming_distance`, `event_distance`, `premature_stop`, `indelsyn`, `indel_frameshifting`
+- `combined_variants.vcf`: Combined variant calls (includes `INFO` tags such as `CLUSTER`, `REFERENCE_ID`, and optional `BARCODE_ID`)
+- `detailed_mutations.csv`: Detailed analysis with columns including `name`, `reference_id`, `barcode_id`, `consensus_sequence`, `mutations`, `hamming_distance`, `event_distance`, `premature_stop`, `indelsyn`, `indel_frameshifting`
 - `pool_variant_counts.csv`: wide table, rows = VCF entries (CHROM, POS, REF, ALT), columns = pools
 - `pool_haplotype_counts.csv`: rows = consensus haplotypes (cluster), columns = pools
   - Columns: `CONSENSUS`, `REFERENCE_ID`, `MUTATIONS` (nucleotide, position-sorted), `AA_MUTATIONS` (non-synonymous only, grouped by codon), plus per-pool count columns
