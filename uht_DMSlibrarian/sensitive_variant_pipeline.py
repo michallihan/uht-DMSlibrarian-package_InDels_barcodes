@@ -485,6 +485,8 @@ def combine_vcf_files(vcf_dir, output_vcf):
         # Get list of VCF files
         vcf_files = []
         for file in os.listdir(vcf_dir):
+            if file.startswith('.'):
+                continue
             if file.endswith('.vcf'):
                 vcf_files.append(os.path.join(vcf_dir, file))
 
@@ -594,6 +596,8 @@ def main():
     # Get list of consensus files
     consensus_files = []
     for file in os.listdir(consensus_dir):
+        if file.startswith('.'):
+            continue
         if file.endswith('_consensus.fasta'):
             consensus_files.append(os.path.join(consensus_dir, file))
     

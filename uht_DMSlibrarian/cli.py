@@ -454,6 +454,8 @@ def run_variant_calling(args, ref_manager=None):
     # Get list of consensus files
     consensus_files = []
     for file in os.listdir(consensus_dir):
+        if file.startswith('.'):
+            continue
         if file.endswith('_consensus.fasta'):
             consensus_files.append(os.path.join(consensus_dir, file))
 
@@ -657,6 +659,8 @@ def count_files_in_directory(directory, pattern_start="", pattern_end=""):
         count = 0
         if os.path.exists(directory):
             for file in os.listdir(directory):
+                if file.startswith('.'):
+                    continue
                 if file.startswith(pattern_start) and file.endswith(pattern_end):
                     count += 1
         return count

@@ -386,7 +386,10 @@ def extract_umi_from_assembled(seq: str, umi_len: int, left_ignore: int, right_i
 
 def load_consensus_fasta(consensus_dir: str) -> Dict[str, str]:
     cons: Dict[str, str] = {}
-    files = [f for f in os.listdir(consensus_dir) if f.endswith('.fasta') or f.endswith('.fa')]
+    files = [
+        f for f in os.listdir(consensus_dir)
+        if not f.startswith('.') and (f.endswith('.fasta') or f.endswith('.fa'))
+    ]
     total = len(files)
     for idx, fn in enumerate(files):
         if idx % 1000 == 0 and idx > 0:
@@ -518,6 +521,8 @@ def collect_all_variant_rows(variants_dir: str) -> Tuple[List[Tuple[str,int,str,
     unique: Dict[Tuple[str,int,str,str], int] = {}
     per_consensus: Dict[str, List[int]] = {}
     for fn in os.listdir(variants_dir):
+        if fn.startswith('.'):
+            continue
         if not fn.endswith('.vcf'):
             continue
         name = Path(fn).stem  # matches consensus stem
@@ -570,6 +575,8 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
         ref_sequences = {default_ref_id: Seq(ref_seq)}
 
     for fn in os.listdir(variants_dir):
+        if fn.startswith('.'):
+            continue
         if not fn.endswith('.vcf'):
             continue
         name = Path(fn).stem
@@ -638,6 +645,8 @@ def find_r1_r2_pairs(folder: str) -> List[Tuple[str, str]]:
     r2_files = {}
     
     for fn in os.listdir(folder):
+        if fn.startswith('.'):
+            continue
         if not (fn.endswith('.fastq') or fn.endswith('.fastq.gz')):
             continue
         
@@ -698,6 +707,8 @@ def find_single_fastqs(folder: str) -> List[str]:
     """
     files: List[str] = []
     for fn in os.listdir(folder):
+        if fn.startswith('.'):
+            continue
         if not (fn.endswith('.fastq') or fn.endswith('.fastq.gz')):
             continue
         if '.assembled.' in fn or '.unassembled.' in fn or '.discarded.' in fn:
