@@ -77,6 +77,86 @@ def get_amino_acid_position(dna_pos: int) -> int:
     return (dna_pos - 1) // 3 + 1
 
 
+def translate_codon(codon: str) -> str:
+    """Translate a single codon to one-letter amino acid; returns X if invalid."""
+    if not codon or len(codon) != 3:
+        return 'X'
+    c = codon.upper()
+    if any(nt not in 'ATCG' for nt in c):
+        return 'X'
+    try:
+        return str(Seq(c).translate())[0]
+    except Exception:
+        return 'X'
+
+
+def build_ref_to_consensus_map(reference_seq: str, variants: List[Tuple[str, int, str, str]]) -> Dict[int, Optional[int]]:
+    """
+    Build 1-based mapping from reference DNA positions to consensus DNA positions.
+    Deleted reference positions map to None.
+    """
+    ref_len = len(reference_seq)
+    ref_to_cons: Dict[int, Optional[int]] = {}
+
+    ref_pos = 1
+    cons_pos = 1
+    sorted_variants = sorted(variants, key=lambda x: x[1])
+
+    for _chrom, pos, ref_nt, alt_nt in sorted_variants:
+        ref_nt_len = len(ref_nt)
+        alt_nt_len = len(alt_nt)
+
+        while ref_pos < pos and ref_pos <= ref_len:
+            ref_to_cons[ref_pos] = cons_pos
+            ref_pos += 1
+            cons_pos += 1
+
+        # Overlapping/out-of-order variants
+        if pos < ref_pos:
+            continue
+
+        shared = min(ref_nt_len, alt_nt_len)
+        for i in range(shared):
+            rp = ref_pos + i
+            if rp <= ref_len:
+                ref_to_cons[rp] = cons_pos + i
+
+        for i in range(shared, ref_nt_len):
+            rp = ref_pos + i
+            if rp <= ref_len:
+                ref_to_cons[rp] = None
+
+        ref_pos += ref_nt_len
+        cons_pos += alt_nt_len
+
+    while ref_pos <= ref_len:
+        ref_to_cons[ref_pos] = cons_pos
+        ref_pos += 1
+        cons_pos += 1
+
+    return ref_to_cons
+
+
+def get_codon_at_position(dna_seq: str, aa_pos: int) -> str:
+    """Return 3-nt codon at 1-based AA position in an ungapped DNA sequence."""
+    start = (aa_pos - 1) * 3
+    if start < 0 or start + 3 > len(dna_seq):
+        return ''
+    return dna_seq[start:start + 3]
+
+
+def get_consensus_codon_for_reference_aa(consensus_dna: str, ref_to_cons_map: Dict[int, Optional[int]], aa_pos: int) -> str:
+    """Return consensus codon that corresponds to reference AA position."""
+    ref_start = (aa_pos - 1) * 3 + 1
+    nts = []
+    for rp in (ref_start, ref_start + 1, ref_start + 2):
+        cp = ref_to_cons_map.get(rp)
+        if cp is None or cp < 1 or cp > len(consensus_dna):
+            return ''
+        nts.append(consensus_dna[cp - 1])
+    return ''.join(nts)
+
+
 def _variant_is_complex_indel(ref_nt: str, alt_nt: str) -> bool:
     return len(ref_nt) != 1 or len(alt_nt) != 1
 
@@ -504,6 +584,7 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
         ref_protein = translate_dna_to_protein(ref_dna)
         consensus_dna = apply_variants_to_reference(ref_dna, variants)
         consensus_protein = translate_dna_to_protein(consensus_dna)
+        ref_to_cons_map = build_ref_to_consensus_map(ref_dna, variants)
 
         aa_muts = []
         seen = set()
@@ -521,14 +602,17 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
                     seen.add(label)
                 continue
 
-            if pos_aa <= len(ref_protein) and pos_aa <= len(consensus_protein):
-                wt_aa = ref_protein[pos_aa - 1]
-                mut_aa = consensus_protein[pos_aa - 1]
-                if wt_aa != mut_aa:
-                    label = f"{wt_aa}{pos_aa}{mut_aa}"
-                    if label not in seen:
-                        aa_muts.append(label)
-                        seen.add(label)
+            # Map this reference AA position onto consensus coordinates to avoid
+            # off-by-one AA calls downstream of indels.
+            ref_codon = get_codon_at_position(ref_dna, pos_aa)
+            cons_codon = get_consensus_codon_for_reference_aa(consensus_dna, ref_to_cons_map, pos_aa)
+            wt_aa = translate_codon(ref_codon)
+            mut_aa = translate_codon(cons_codon)
+            if wt_aa != mut_aa:
+                label = f"{wt_aa}{pos_aa}{mut_aa}"
+                if label not in seen:
+                    aa_muts.append(label)
+                    seen.add(label)
 
         aa_muts_str = '+'.join(aa_muts) if aa_muts else 'WT'
         rows.append((name, muts_str, aa_muts_str, ref_id))
