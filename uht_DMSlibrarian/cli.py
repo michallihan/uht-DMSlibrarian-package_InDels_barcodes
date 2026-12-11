@@ -30,6 +30,7 @@ from . import sensitive_variant_pipeline
 from . import vcf2csv_detailed
 from . import ngs_count
 from . import fitness_analysis
+from . import dictionary_merge
 from .reference_manager import ReferenceManager
 
 
@@ -174,6 +175,17 @@ def run_consensus_generation(args):
     if total_clusters == 0:
         print("No cluster files found!")
         return False
+
+    # Remove consensus files whose cluster no longer exists (left by an earlier
+    # clustering run); they would otherwise be passed on to variant calling.
+    cluster_names = {Path(cf).stem for cf in cluster_files}
+    orphans = [f for f in os.listdir(output_dir)
+               if f.endswith('_consensus.fasta') and not f.startswith('.')
+               and f[:-len('_consensus.fasta')] not in cluster_names]
+    for f in orphans:
+        os.remove(os.path.join(output_dir, f))
+    if orphans:
+        print(f"Removed {len(orphans):,} consensus files with no matching cluster file (from an earlier run)")
 
     # Track progress
     success_count = 0
@@ -390,7 +402,7 @@ def run_variant_calling(args, ref_manager=None):
     combined_vcf = args.combined_vcf
     max_workers = args.max_workers
     memory_monitor = getattr(args, 'memory_monitor', False)
-    include_indels = getattr(args, 'include_indels', False)
+    include_indels = getattr(args, 'include_indels', True)
     barcodes_fasta = getattr(args, 'barcodes', None)
     barcode_mismatches = max(0, int(getattr(args, 'barcode_mismatches', 0)))
 
@@ -461,6 +473,18 @@ def run_variant_calling(args, ref_manager=None):
 
     total_consensus = len(consensus_files)
     print(f"Found {total_consensus:,} consensus files to process\n")
+
+    # Remove VCFs whose consensus no longer exists (left by an earlier run);
+    # they would otherwise be combined and counted as dictionary members.
+    consensus_names = {Path(cf).stem for cf in consensus_files}
+    orphans = [f for f in os.listdir(output_dir)
+               if f.endswith('.vcf') and not f.startswith('.')
+               and f[:-len('.vcf')] not in consensus_names
+               and os.path.abspath(os.path.join(output_dir, f)) != os.path.abspath(combined_vcf)]
+    for f in orphans:
+        os.remove(os.path.join(output_dir, f))
+    if orphans:
+        print(f"Removed {len(orphans):,} VCF files with no matching consensus file (from an earlier run)\n")
 
     # Track progress
     success_count = 0
@@ -640,6 +664,15 @@ def run_analysis(args, ref_manager=None):
     return vcf2csv_detailed.vcf_to_csv_detailed(args.input_vcf, reference_for_analysis, args.output)
 
 
+def run_dictionary_merge(args):
+    """Merge two completed dictionary output directories."""
+    return dictionary_merge.merge_dictionary_outputs(
+        input_dir_a=args.input_dir_a,
+        input_dir_b=args.input_dir_b,
+        output_dir=args.output_dir,
+    )
+
+
 def count_fasta_sequences(fasta_file):
     """Count sequences in a FASTA file."""
     try:
@@ -669,13 +702,17 @@ def count_files_in_directory(directory, pattern_start="", pattern_end=""):
 
 
 def count_vcf_variants(vcf_file):
-    """Count variant lines in a VCF file (excluding header)."""
+    """Count variant lines in a VCF file (excluding header and the position-0
+    WT / gene-absent marker lines of the combined VCF)."""
     try:
         count = 0
         with open(vcf_file, 'r') as f:
             for line in f:
-                if not line.startswith('#'):
-                    count += 1
+                if line.startswith('#') or not line.strip():
+                    continue
+                if line.split('\t')[1] == '0':
+                    continue
+                count += 1
         return count
     except Exception:
         return None
@@ -744,7 +781,7 @@ def write_pipeline_report(args, pipeline_stats, start_time, end_time, report_fil
         f.write(f"Size threshold: {args.size_thresh}\n")
         f.write(f"Max reads per consensus: {args.max_reads}\n")
         f.write(f"Max workers: {args.max_workers}\n")
-        f.write(f"Include indels: {getattr(args, 'include_indels', False)}\n")
+        f.write(f"Include indels: {getattr(args, 'include_indels', True)}\n")
         f.write("\n")
         
         # Pipeline statistics
@@ -851,7 +888,7 @@ def run_full_pipeline(args):
     print(f"Size threshold: {args.size_thresh}")
     print(f"Max reads per consensus: {args.max_reads}")
     print(f"Max workers: {args.max_workers}")
-    print(f"Include indels: {getattr(args, 'include_indels', False)}")
+    print(f"Include indels: {getattr(args, 'include_indels', True)}")
     print(f"{'='*80}")
 
     # Create output directory
@@ -951,7 +988,7 @@ def run_full_pipeline(args):
         combined_vcf=combined_vcf,
         max_workers=args.max_workers,
         memory_monitor=getattr(args, 'memory_monitor', False),
-        include_indels=getattr(args, 'include_indels', False),
+        include_indels=getattr(args, 'include_indels', True),
         barcodes=getattr(args, 'barcodes', None),
         barcode_mismatches=getattr(args, 'barcode_mismatches', 0),
     )
@@ -1061,7 +1098,8 @@ Examples:
     all_parser.add_argument('--min_probe_score', type=int, default=15, help='Minimal alignment score of probe for processing (default: 15)')
     all_parser.add_argument('--report', help='Path to output report file. Generates a summary report with execution time, parameters, and statistics.')
     all_parser.add_argument('--memory_monitor', action='store_true', help='Enable memory monitoring during consensus generation and variant calling (requires psutil)')
-    all_parser.add_argument('--include_indels', action='store_true', help='Include insertion/deletion variants during variant calling (default: disabled)')
+    all_parser.add_argument('--include_indels', dest='include_indels', action='store_true', default=True, help='Include insertion/deletion variants during variant calling (default: enabled)')
+    all_parser.add_argument('--no_indels', dest='include_indels', action='store_false', help='Disable insertion/deletion variant calling (SNP-only)')
     all_parser.add_argument('--barcodes', type=str, default=None, help='Optional barcode FASTA file (headers are barcode labels)')
     all_parser.add_argument('--barcode_mismatches', type=int, default=0, help='Maximum mismatches allowed for barcode matching (default: 0)')
     
@@ -1100,7 +1138,8 @@ Examples:
     variant_parser.add_argument('--combined_vcf', required=True, help='Combined VCF output file')
     variant_parser.add_argument('--max_workers', type=int, default=4, help='Max parallel workers (default: 4)')
     variant_parser.add_argument('--memory_monitor', action='store_true', help='Enable memory monitoring (requires psutil)')
-    variant_parser.add_argument('--include_indels', action='store_true', help='Include insertion/deletion variants during variant calling (default: disabled)')
+    variant_parser.add_argument('--include_indels', dest='include_indels', action='store_true', default=True, help='Include insertion/deletion variants during variant calling (default: enabled)')
+    variant_parser.add_argument('--no_indels', dest='include_indels', action='store_false', help='Disable insertion/deletion variant calling (SNP-only)')
     variant_parser.add_argument('--barcodes', type=str, default=None, help='Optional barcode FASTA file (headers are barcode labels)')
     variant_parser.add_argument('--barcode_mismatches', type=int, default=0, help='Maximum mismatches allowed for barcode matching (default: 0)')
     
@@ -1108,6 +1147,11 @@ Examples:
     analyze_parser.add_argument('--input_vcf', required=True, help='Input combined VCF file')
     analyze_parser.add_argument('--reference', required=True, help='Reference FASTA file')
     analyze_parser.add_argument('--output', required=True, help='Output CSV file')
+
+    merge_parser = subparsers.add_parser('merge', help='Merge two completed dictionary outputs into a new folder')
+    merge_parser.add_argument('--input_dir_a', required=True, help='First completed dictionary output directory')
+    merge_parser.add_argument('--input_dir_b', required=True, help='Second completed dictionary output directory')
+    merge_parser.add_argument('--output_dir', required=True, help='New output directory for the merged dictionary')
     
     # NGS counting command
     ngs_parser = subparsers.add_parser('ngs_count', help='Count pool reads per variant via UMI matching')
@@ -1123,7 +1167,7 @@ Examples:
     ngs_parser.add_argument('--output', required=True, help='Output counts CSV file')
     ngs_parser.add_argument('--left_ignore', type=int, default=22, help='Bases to ignore from start of assembled read (default: 22)')
     ngs_parser.add_argument('--right_ignore', type=int, default=24, help='Bases to ignore from end of assembled read (default: 24)')
-    ngs_parser.add_argument('--pear_min_overlap', type=int, default=20, help='Minimum overlap length for PEAR read merging (default: 20)')
+    ngs_parser.add_argument('--pear_min_overlap', type=int, default=None, help='Minimum overlap length for PEAR read merging (default: 20, or 1 with --pear_yolo)')
     ngs_parser.add_argument('--pear_yolo', action='store_true', help='Maximally permissive PEAR: disables p-value test (-p 1.0) and sets min overlap to 1 unless --pear_min_overlap is specified')
 
     # Fitness analysis command
@@ -1133,6 +1177,7 @@ Examples:
     fitness_parser.add_argument('--input_pools', required=True, nargs='+', help='Input pool names (space-separated)')
     fitness_parser.add_argument('--output_pools', required=True, nargs='+', help='Output pool names (space-separated, paired with inputs)')
     fitness_parser.add_argument('--min_input', type=int, default=10, help='Minimum count threshold in input pools (default: 10)')
+    fitness_parser.add_argument('--pseudocount', '--pseudocounts', dest='pseudocounts', type=float, default=1e-10, help='Pseudocount added to relative frequencies before the log-ratio fitness calculation (default: 1e-10). With 0, replicates with a zero count are left out of the average')
     fitness_parser.add_argument('--aa_filter', type=str, default=None, help='Filter mutability plot to specific mutant amino acid (e.g., S for serine, P for proline, * for stop codons)')
     fitness_parser.add_argument('--group_by_reference', action='store_true', help='Generate separate plots per reference template (requires REFERENCE_ID column in input)')
     fitness_parser.add_argument('--error_model', type=str, default='bootstrap', choices=['bootstrap', 'dimsum_analog', 'droplet_full'], help='Error model to use (default: bootstrap)')
@@ -1149,6 +1194,29 @@ Examples:
     fitness_parser.add_argument('--shrinkage_prior_mean', type=float, default=0.0, help='Prior mean for shrinkage if mode is normal_prior (default: 0.0)')
     fitness_parser.add_argument('--shrinkage_prior_var', type=float, default=1.0, help='Prior variance for shrinkage if mode is normal_prior (default: 1.0)')
     fitness_parser.add_argument('--diagnostics_distance', type=str, default='hamming', choices=['hamming', 'levenshtein', 'aa_event_distance'], help='Distance metric for diagnostics plots (default: hamming)')
+
+    filter_scan_parser = subparsers.add_parser('filter_scan', help='Scan min_input thresholds and summarize replicate correlations')
+    filter_scan_parser.add_argument('--input', required=True, help='Input CSV file (merged_on_nonsyn_counts.csv)')
+    filter_scan_parser.add_argument('--output_dir', required=True, help='Output directory for scan summaries and per-threshold results')
+    filter_scan_parser.add_argument('--input_pools', required=True, nargs='+', help='Input pool names (space-separated)')
+    filter_scan_parser.add_argument('--output_pools', required=True, nargs='+', help='Output pool names (space-separated, paired with inputs)')
+    filter_scan_parser.add_argument('--error_model', type=str, default='bootstrap', choices=['bootstrap', 'dimsum_analog', 'droplet_full'], help='Error model to use (default: bootstrap)')
+    filter_scan_parser.add_argument('--error_model_config', type=str, default=None, help='Path to YAML/JSON error model config file')
+    filter_scan_parser.add_argument('--fit_error_model', type=str, default=None, help='Whether to fit the selected error model (true/false)')
+    filter_scan_parser.add_argument('--error_model_bootstraps', type=int, default=None, help='Bootstrap iterations for error model uncertainty')
+    filter_scan_parser.add_argument('--single_rep_mode', type=str, default='fallback', choices=['fallback', 'fail', 'force'], help='Single-replicate behavior (default: fallback)')
+    filter_scan_parser.add_argument('--random_seed', type=int, default=42, help='Random seed for fitting/bootstrapping (default: 42)')
+    filter_scan_parser.add_argument('--stage_metrics_json', type=str, default=None, help='Optional JSON file with upstream stage metrics')
+    filter_scan_parser.add_argument('--attribution_scale', type=str, default='both', choices=['variance', 'fraction', 'both'], help='Stage attribution scale in outputs (default: both)')
+    filter_scan_parser.add_argument('--shrinkage', type=str, default='none', choices=['none', 'normal_prior'], help='Optional fitness shrinkage mode (default: none)')
+    filter_scan_parser.add_argument('--shrinkage_prior_mean', type=float, default=0.0, help='Prior mean for shrinkage if mode is normal_prior (default: 0.0)')
+    filter_scan_parser.add_argument('--shrinkage_prior_var', type=float, default=1.0, help='Prior variance for shrinkage if mode is normal_prior (default: 1.0)')
+    filter_scan_parser.add_argument('--sigma_filter', type=float, default=None, help='Optional maximum fitness sigma to retain for plotting and Pearson calculation')
+    filter_scan_parser.add_argument('--start_counts', type=int, required=True, help='Minimum min_input value to scan')
+    filter_scan_parser.add_argument('--end_counts', type=int, required=True, help='Maximum min_input value to scan')
+    filter_scan_parser.add_argument('--iteration', type=int, required=True, help='Step size for min_input scanning')
+    filter_scan_parser.add_argument('--diagnostics_distance', type=str, default='hamming', choices=['hamming', 'levenshtein', 'aa_event_distance'], help='Distance metric for diagnostics plots (default: hamming)')
+    filter_scan_parser.add_argument('--pseudocount', '--pseudocounts', dest='pseudocounts', type=float, default=1e-10, help='Pseudocount added to relative frequencies before the log-ratio fitness calculation (default: 1e-10)')
     
     # GUI command
     gui_parser = subparsers.add_parser('gui', help='Launch interactive web-based GUI')
@@ -1189,6 +1257,11 @@ Examples:
             print("Multi-reference mode enabled: using reference-specific AA translations")
         print()
         success = run_analysis(args, ref_manager=ref_manager)
+    elif args.command == 'merge':
+        print("=" * 60)
+        print("DICTIONARY MERGE")
+        print("=" * 60)
+        success = run_dictionary_merge(args)
     elif args.command == 'ngs_count':
         print("=" * 60)
         print("NGS POOL COUNTING")
@@ -1203,8 +1276,8 @@ Examples:
 
         # Handle pear_yolo: if enabled and user didn't specify overlap, use 1
         pear_overlap = args.pear_min_overlap
-        if args.pear_yolo and args.pear_min_overlap == 20:  # 20 is the default
-            pear_overlap = 1
+        if pear_overlap is None:
+            pear_overlap = 1 if args.pear_yolo else 20
 
         success = ngs_count.run_ngs_count(
             args.pools_dir,
@@ -1248,6 +1321,34 @@ Examples:
             args.shrinkage_prior_mean,
             args.shrinkage_prior_var,
             args.diagnostics_distance,
+            args.pseudocounts,
+        )
+    elif args.command == 'filter_scan':
+        print("=" * 60)
+        print("FILTER SCAN")
+        print("=" * 60)
+        success = fitness_analysis.run_filter_scan(
+            input_csv=args.input,
+            output_dir=args.output_dir,
+            input_pools=args.input_pools,
+            output_pools=args.output_pools,
+            error_model=args.error_model,
+            shrinkage=args.shrinkage,
+            start_counts=args.start_counts,
+            end_counts=args.end_counts,
+            iteration=args.iteration,
+            error_model_config=args.error_model_config,
+            fit_error_model=(args.fit_error_model.lower() == 'true') if isinstance(args.fit_error_model, str) else None,
+            error_model_bootstraps=args.error_model_bootstraps,
+            single_rep_mode=args.single_rep_mode,
+            random_seed=args.random_seed,
+            stage_metrics_json=args.stage_metrics_json,
+            attribution_scale=args.attribution_scale,
+            shrinkage_prior_mean=args.shrinkage_prior_mean,
+            shrinkage_prior_var=args.shrinkage_prior_var,
+            sigma_filter=args.sigma_filter,
+            diagnostics_distance=args.diagnostics_distance,
+            pseudocounts=args.pseudocounts,
         )
     elif args.command == 'gui':
         try:

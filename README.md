@@ -61,7 +61,7 @@ conda install -c bioconda cd-hit abpoa minimap2 bcftools
 **UMI Extraction:**
 - `--umi_len` (default: 52): Length of the UMI in base pairs
 - `--umi_loc` (default: 'up'): Location of UMI relative to probe. Options: 'up' (upstream) or 'down' (downstream)
-- `--min_probe_score` (default: 15): Minimum alignment score required for probe matching. For a 50bp probe, perfect match = 50. Lower values accept more mismatches.
+- `--min_probe_score` (default: 15): Minimum alignment score required for probe matching (inclusive). A perfect match scores the probe length (e.g. 50 for a 50 bp probe); each mismatch costs 2 and each indel 3-4, so lower values accept more sequencing errors in the probe. Setting it to the probe length accepts exact matches only. Probe-free reads score well below half the probe length.
 
 **Clustering:**
 - `--fast` (default: True): Use fast CD-HIT clustering (recommended)
@@ -80,7 +80,7 @@ conda install -c bioconda cd-hit abpoa minimap2 bcftools
 **Performance:**
 - `--max_workers` (default: 4): Number of parallel workers for consensus generation and variant calling. Increase for faster processing if you have more CPU cores available.
 - `--memory_monitor`: Enable memory monitoring during consensus generation and variant calling. When enabled, the pipeline will dynamically adjust worker count and batch sizes based on system memory pressure, pause when memory is critically high, and display memory usage in progress output. Requires `psutil` package (`pip install psutil`). Disabled by default.
-- `--include_indels`: Include insertion/deletion variants during variant calling (default: disabled, SNP-only).
+- `--include_indels`: Include insertion/deletion variants during variant calling (default: enabled). Use `--no_indels` to restrict variant calling to SNPs only.
 - `--barcodes` (optional): FASTA of expected barcode sequences. Sequence headers are used as barcode labels; matching label is written as `BARCODE_ID` in VCF INFO.
 - `--barcode_mismatches` (default: 0): Maximum number of mismatches allowed when matching barcodes to consensus sequences (applies in both forward and reverse-complement directions).
 
@@ -121,7 +121,7 @@ ATGCGATCGATCG...
 
 **Output integration:**
 - `detailed_mutations.csv`: Contains `reference_id` column indicating which reference was used for each consensus
-- `pool_haplotype_counts.csv`: Contains `REFERENCE_ID` column for each haplotype
+- `pool_haplotype_counts.csv`: Contains `REFERENCE_ID` and full variant `AA_SEQUENCE` for each haplotype
 - `merged_on_nonsyn_counts.csv`: Groups by (REFERENCE_ID, AA_MUTATIONS) to keep genes separate
 
 For single-reference experiments, the pipeline works as before with no changes required.
@@ -171,7 +171,15 @@ umic-seq-pacbio analyze \
   --input_vcf combined_variants.vcf \
   --reference reference.fasta \
   --output final_results.csv
+
+# Merge two completed dictionary outputs
+umic-seq-pacbio merge \
+  --input_dir_a /path/to/dictionary_a \
+  --input_dir_b /path/to/dictionary_b \
+  --output_dir /path/to/merged_dictionary
 ```
+
+The `merge` command expects each input directory to contain a `consensus/` folder, a `variants/` folder, a `combined_variants.vcf`, and any CSV outputs you want carried forward. The larger dictionary keeps its existing cluster numbering; the smaller one is renumbered and appended. The merged output directory contains new `consensus/` and `variants/` folders, a rebuilt `combined_variants.vcf`, and merged CSV files with the renamed cluster IDs propagated into `name` and `cluster_name` columns.
 
 ### NGS Pool Counting (Illumina) with UMI matching and haplotypes
 
@@ -223,10 +231,10 @@ Inputs:
 Outputs:
 - `pool_variant_counts.csv`: wide table, rows = VCF entries (CHROM, POS, REF, ALT), columns = pools
 - `pool_haplotype_counts.csv`: rows = consensus haplotypes (cluster), columns = pools
-  - Columns: `CONSENSUS`, `REFERENCE_ID`, `MUTATIONS` (nucleotide, position-sorted), `AA_MUTATIONS` (non-synonymous only, grouped by codon), plus per-pool count columns
+  - Columns: `CONSENSUS`, `REFERENCE_ID`, `MUTATIONS` (nucleotide, position-sorted), `AA_MUTATIONS` (non-synonymous only, grouped by codon), `AA_SEQUENCE`, plus per-pool count columns
   - Example AA format: `S45F+Y76P` or in-frame indels like `T241del`, `T241insAT`; wild type is `WT`
 - `merged_on_nonsyn_counts.csv`: haplotype counts merged by identical (REFERENCE_ID, AA_MUTATIONS) patterns
-  - Columns: `REFERENCE_ID`, `AA_MUTATIONS`, `CONSENSUS_IDS`, `NUC_MUTATIONS`, plus per-pool count columns
+  - Columns: `REFERENCE_ID`, `AA_MUTATIONS`, `AA_SEQUENCE`, `CONSENSUS_IDS`, `NUC_MUTATIONS`, plus per-pool count columns
   - Keeps genes separate when using multi-reference mode
 
 Notes:
@@ -264,6 +272,7 @@ umic-seq-pacbio fitness \
 - `--input_pools`: Space-separated list of input pool names (e.g., `pool1 pool2`)
 - `--output_pools`: Space-separated list of output pool names, paired with inputs (e.g., `pool3 pool4`)
 - `--min_input` (default: 10): Minimum count threshold in input pools; variants below this in any input are filtered out
+- `--pseudocount`, `--pseudocounts` (default: `1e-10`): Pseudocount added to each relative frequency before computing `log((rel_output + pseudocount) / (rel_input + pseudocount))`. With `0`, a replicate with zero input or output reads is undefined (`#NA` in CSV) and excluded from `fitness_avg`
 - `--aa_filter` (optional): Filter mutability plot to specific mutant amino acid (e.g., `S` for serine, `P` for proline, `*` for stop codons)
 - `--group_by_reference` (optional): Generate separate plots and analysis per reference template. Requires `REFERENCE_ID` column in input (created automatically when using multi-reference mode)
 - `--error_model` (default: `bootstrap`): Error model for uncertainty (`bootstrap`, `dimsum_analog`, `droplet_full`)
@@ -280,7 +289,7 @@ umic-seq-pacbio fitness \
 - `--diagnostics_distance` (default: `hamming`): Distance metric for diagnostics plots (`hamming`, `levenshtein`, `aa_event_distance`)
 
 **Outputs:**
-- `fitness_analysis_results.csv`: Processed data with fitness calculations, relative frequencies, mutation annotations, uncertainty columns, optional shrinkage columns, and distance metrics (`hamming`, `levenshtein`, `aa_event_distance`)
+- `fitness_analysis_results.csv`: Processed data with fitness calculations, relative frequencies, mutation annotations, propagated `AA_SEQUENCE`, uncertainty columns, optional shrinkage columns, and distance metrics (`hamming`, `levenshtein`, `aa_event_distance`)
 - `error_model_report.html`: Detailed visual report of model fit, diagnostics, and per-variant uncertainty (if `--report_html true`)
   - Includes model workflow, stage variance composition, stage glossary, identifiability diagnostics, and shrinkage visuals
 - `error_model_parameters.csv`: Fitted model parameter estimates
@@ -302,6 +311,7 @@ umic-seq-pacbio fitness \
   - Stop codons
   - Proline mutations
   - All other mutations
+  - Frameshifts
 - `fitness_distributions_shrunk.png`: Same single-mutant KDEs using `fitness_shrunk` (when available)
 - `hamming_distributions.png`: Overlaid KDE plots for fitness distributions at distances 1-5 using `--diagnostics_distance` (filename kept for compatibility)
 - `hamming_distributions_shrunk.png`: Same distance KDEs using `fitness_shrunk` (when available)
@@ -342,7 +352,7 @@ umic-seq-pacbio fitness \
 ### Threshold Selection Guide
 
 **Quick reference:**
-- **High-quality data**: For a 50 bp probe, use `--min_probe_score 30-40`
+- **Probe score**: Probe length minus 4 tolerates two mismatches or one indel (e.g. `--min_probe_score 23` for a 27 bp probe, 46 for a 50 bp probe)
 - **Q30+ data**: Use `--identity 0.85-0.90`
 - **Rare variant detection**: Lower `--size_thresh` (e.g., 3)
 - **High-confidence only**: Higher `--size_thresh` (e.g., 20)
@@ -356,14 +366,15 @@ The pipeline generates:
 - `consensus_results/`: Consensus sequences per cluster
 - `variant_results/`: Individual VCF files per cluster
 - `combined_variants.vcf`: Combined variant calls (includes `INFO` tags such as `CLUSTER`, `REFERENCE_ID`, and optional `BARCODE_ID`)
+- `merged_dictionary/`: Output from `umic-seq-pacbio merge`, containing merged `consensus/`, merged `variants/`, a rebuilt `combined_variants.vcf`, and merged CSV analysis tables
 - `detailed_mutations.csv`: Detailed analysis with columns including `name`, `reference_id`, `barcode_id`, `consensus_sequence`, `mutations`, `hamming_distance`, `event_distance`, `premature_stop`, `indelsyn`, `indel_frameshifting`
 - `pool_variant_counts.csv`: wide table, rows = VCF entries (CHROM, POS, REF, ALT), columns = pools
 - `pool_haplotype_counts.csv`: rows = consensus haplotypes (cluster), columns = pools
-  - Columns: `CONSENSUS`, `REFERENCE_ID`, `MUTATIONS` (nucleotide, position-sorted), `AA_MUTATIONS` (non-synonymous only, grouped by codon), plus per-pool count columns
+  - Columns: `CONSENSUS`, `REFERENCE_ID`, `MUTATIONS` (nucleotide, position-sorted), `AA_MUTATIONS` (non-synonymous only, grouped by codon), `AA_SEQUENCE`, plus per-pool count columns
   - Example AA format: `S45F+Y76P` or in-frame indels like `T241del`, `T241insAT`; wild type is `WT`
 - `merged_on_nonsyn_counts.csv`: haplotype counts merged by identical (REFERENCE_ID, AA_MUTATIONS) patterns
-  - Columns: `REFERENCE_ID`, `AA_MUTATIONS`, `CONSENSUS_IDS`, `NUC_MUTATIONS`, plus per-pool count columns
-- `fitness_analysis_results.csv`: Processed fitness data with log ratios, annotations, model-derived uncertainty, and optional shrinkage outputs (from fitness analysis step)
+  - Columns: `REFERENCE_ID`, `AA_MUTATIONS`, `AA_SEQUENCE`, `CONSENSUS_IDS`, `NUC_MUTATIONS`, plus per-pool count columns
+- `fitness_analysis_results.csv`: Processed fitness data with log ratios, annotations, propagated `AA_SEQUENCE`, model-derived uncertainty, and optional shrinkage outputs (from fitness analysis step)
 - `error_model_report.html`: Self-contained error model report HTML (if enabled)
 - `error_model_parameters.csv`: Fitted error model parameters
 - `error_model_diagnostics.json`: Error model diagnostics metadata

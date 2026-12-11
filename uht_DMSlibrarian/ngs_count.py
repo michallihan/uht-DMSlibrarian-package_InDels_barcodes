@@ -90,6 +90,34 @@ def translate_codon(codon: str) -> str:
         return 'X'
 
 
+def _variants_to_edits(reference_seq: str, variants: List[Tuple[str, int, str, str]]) -> List[Tuple[int, int, str]]:
+    """Convert VCF variant tuples to sorted non-overlapping (start0, end0, replacement) reference edits."""
+    edits: List[Tuple[int, int, str]] = []
+    for _chrom, pos, ref, alt in variants:
+        start = pos - 1
+        if start < 0 or not ref or reference_seq[start:start + len(ref)] != ref:
+            continue
+        if len(ref) == len(alt):
+            edits.append((start, start + len(ref), alt))
+        elif len(ref) > len(alt):
+            n = len(ref) - len(alt)
+            if len(alt) == 1 and ref[0] == alt[0]:
+                edits.append((pos, pos + n, ''))
+            elif len(alt) == 1 and start == 0 and ref[-1] == alt[0]:
+                edits.append((0, n, ''))
+            else:
+                edits.append((start, start + len(ref), alt))
+        else:
+            if len(ref) == 1 and alt[0] == ref[0]:
+                edits.append((pos, pos, alt[1:]))
+            elif len(ref) == 1 and start == 0 and alt[-1] == ref[0]:
+                edits.append((0, 0, alt[:-1]))
+            else:
+                edits.append((start, start + len(ref), alt))
+    # Empty-span insertions sort before substitutions/deletions at the same index
+    return sorted(edits, key=lambda e: (e[0], e[1] - e[0]))
+
+
 def build_ref_to_consensus_map(reference_seq: str, variants: List[Tuple[str, int, str, str]]) -> Dict[int, Optional[int]]:
     """
     Build 1-based mapping from reference DNA positions to consensus DNA positions.
@@ -98,41 +126,33 @@ def build_ref_to_consensus_map(reference_seq: str, variants: List[Tuple[str, int
     ref_len = len(reference_seq)
     ref_to_cons: Dict[int, Optional[int]] = {}
 
-    ref_pos = 1
-    cons_pos = 1
-    sorted_variants = sorted(variants, key=lambda x: x[1])
-
-    for _chrom, pos, ref_nt, alt_nt in sorted_variants:
-        ref_nt_len = len(ref_nt)
-        alt_nt_len = len(alt_nt)
-
-        while ref_pos < pos and ref_pos <= ref_len:
-            ref_to_cons[ref_pos] = cons_pos
-            ref_pos += 1
-            cons_pos += 1
-
-        # Overlapping/out-of-order variants
-        if pos < ref_pos:
+    ref_cursor = 0
+    cons_cursor = 0
+    for start0, end0, repl in _variants_to_edits(reference_seq, variants):
+        if start0 < ref_cursor:
             continue
+        while ref_cursor < start0 and ref_cursor < ref_len:
+            ref_to_cons[ref_cursor + 1] = cons_cursor + 1
+            ref_cursor += 1
+            cons_cursor += 1
 
-        shared = min(ref_nt_len, alt_nt_len)
+        ref_span = end0 - start0
+        repl_span = len(repl)
+        shared = min(ref_span, repl_span)
         for i in range(shared):
-            rp = ref_pos + i
-            if rp <= ref_len:
-                ref_to_cons[rp] = cons_pos + i
+            if start0 + i < ref_len:
+                ref_to_cons[start0 + i + 1] = cons_cursor + i + 1
+        for i in range(shared, ref_span):
+            if start0 + i < ref_len:
+                ref_to_cons[start0 + i + 1] = None
 
-        for i in range(shared, ref_nt_len):
-            rp = ref_pos + i
-            if rp <= ref_len:
-                ref_to_cons[rp] = None
+        ref_cursor = end0
+        cons_cursor += repl_span
 
-        ref_pos += ref_nt_len
-        cons_pos += alt_nt_len
-
-    while ref_pos <= ref_len:
-        ref_to_cons[ref_pos] = cons_pos
-        ref_pos += 1
-        cons_pos += 1
+    while ref_cursor < ref_len:
+        ref_to_cons[ref_cursor + 1] = cons_cursor + 1
+        ref_cursor += 1
+        cons_cursor += 1
 
     return ref_to_cons
 
@@ -220,20 +240,17 @@ def format_inframe_indel_amino_acid(reference_protein: str, alt_protein: str) ->
 
 
 def apply_variants_to_reference(reference_seq: str, variants: List[Tuple[str, int, str, str]]) -> str:
-    """Apply VCF variants to reference sequence (supports substitutions/indels)."""
-    consensus = list(reference_seq)
-    sorted_variants = sorted(variants, key=lambda x: x[1], reverse=True)
-    for _chrom, pos, ref, alt in sorted_variants:
-        pos0 = pos - 1
-        if pos0 < 0 or pos0 >= len(consensus):
+    """Apply SNVs and anchored VCF indels to reference sequence left-to-right."""
+    out: List[str] = []
+    cursor = 0
+    for start0, end0, repl in _variants_to_edits(reference_seq, variants):
+        if start0 < cursor:
             continue
-        ref_len = len(ref)
-        if ref_len == 0:
-            continue
-        current_ref = ''.join(consensus[pos0:pos0 + ref_len])
-        if current_ref == ref:
-            consensus[pos0:pos0 + ref_len] = list(alt)
-    return ''.join(consensus)
+        out.append(reference_seq[cursor:start0])
+        out.append(repl)
+        cursor = end0
+    out.append(reference_seq[cursor:])
+    return ''.join(out)
 
 
 def get_block_ranges(umi_len: int, max_mismatches: int) -> List[Tuple[int, int]]:
@@ -279,8 +296,14 @@ def hamming_distance(a: str, b: str, max_mismatches: int) -> int:
 def find_umi_with_mismatches(query: str, umi_list: List[str],
                              block_index: Dict[Tuple[int, str], List[int]],
                              block_ranges: List[Tuple[int, int]],
-                             max_mismatches: int) -> Optional[int]:
-    """Return index of best matching UMI within max_mismatches or None."""
+                             max_mismatches: int,
+                             cons_list: Optional[List[str]] = None,
+                             genotypes: Optional[Dict[str, object]] = None) -> Optional[int]:
+    """Return index of best matching UMI within max_mismatches or None.
+
+    With cons_list and genotypes, returns -1 if equally good matches belong to
+    consensuses with different genotypes (an ambiguous read).
+    """
     if not block_ranges:
         return None
     candidates = set()
@@ -292,14 +315,25 @@ def find_umi_with_mismatches(query: str, umi_list: List[str],
         return None
     best_idx = None
     best_mismatches = max_mismatches + 1
-    for idx in candidates:
+    best_genotypes = set()
+    for idx in sorted(candidates):
         cand = umi_list[idx]
         mismatches = hamming_distance(query, cand, max_mismatches)
-        if mismatches <= max_mismatches and mismatches < best_mismatches:
+        if mismatches > max_mismatches:
+            continue
+        genotype = None
+        if cons_list is not None:
+            name = cons_list[idx]
+            genotype = AMBIGUOUS if name is AMBIGUOUS else (genotypes or {}).get(name, name)
+        if mismatches < best_mismatches:
             best_mismatches = mismatches
             best_idx = idx
-            if best_mismatches == 0:
-                break
+            best_genotypes = {genotype}
+        elif mismatches == best_mismatches:
+            best_genotypes.add(genotype)
+    if best_idx is not None and cons_list is not None and (
+            len(best_genotypes) > 1 or AMBIGUOUS in best_genotypes):
+        return -1
     return best_idx
 
 
@@ -409,12 +443,32 @@ def load_consensus_fasta(consensus_dir: str) -> Dict[str, str]:
     return cons
 
 
-def build_umi_index(consensus_map: Dict[str, str], umi_len: int) -> Dict[str, str]:
+# Index value for a UMI-length sequence found in consensuses with different
+# genotypes: reads carrying it cannot be assigned and are counted as ambiguous.
+AMBIGUOUS = ''
+
+
+def build_umi_index(consensus_map: Dict[str, str], umi_len: int,
+                    genotypes: Optional[Dict[str, object]] = None) -> Dict[str, str]:
     """Build mapping from UMI (exact) to consensus name.
-    If collisions occur, keep the first seen (deterministic by os.listdir order).
     Index is built from circular sequences on both strands.
+
+    If several consensuses contain the same sequence (e.g. one molecule split
+    into two clusters), the first one seen keeps it when their genotypes agree,
+    since the reads then count towards the same variant either way. If the
+    genotypes differ (given `genotypes`: consensus name -> genotype key), the
+    sequence is marked AMBIGUOUS instead of going to whichever came first.
     """
     idx: Dict[str, str] = {}
+
+    def add(umi: str, name: str) -> None:
+        other = idx.get(umi)
+        if other is None:
+            idx[umi] = name
+        elif (genotypes is not None and other is not AMBIGUOUS and other != name
+              and genotypes.get(other) != genotypes.get(name)):
+            idx[umi] = AMBIGUOUS
+
     total = len(consensus_map)
     for count, (name, seq) in enumerate(consensus_map.items()):
         if count > 0 and count % 1000 == 0:
@@ -430,13 +484,13 @@ def build_umi_index(consensus_map: Dict[str, str], umi_len: int) -> Dict[str, st
         # forward
         for i in range(L):
             umi = seq_circ[i:i+umi_len]
-            if len(umi) == umi_len and umi not in idx:
-                idx[umi] = name
+            if len(umi) == umi_len:
+                add(umi, name)
         # reverse
         for i in range(L):
             umi = seq_rc_circ[i:i+umi_len]
-            if len(umi) == umi_len and umi not in idx:
-                idx[umi] = name
+            if len(umi) == umi_len:
+                add(umi, name)
     return idx
 
 
@@ -489,9 +543,8 @@ def read_vcf_haplotype(vcf_path: str) -> Tuple[str, List[Tuple[str, int, str, st
             if len(parts) < 5:
                 continue
 
-            # Skip WT marker entries (position 0)
-            if parts[1] == '0' and len(parts) > 6 and parts[6] == 'WT':
-                # Extract REFERENCE_ID from WT marker
+            # Skip WT / NO_GENE marker entries (position 0)
+            if parts[1] == '0':
                 if len(parts) > 7:
                     for info_item in parts[7].split(';'):
                         if info_item.startswith('REFERENCE_ID='):
@@ -514,6 +567,20 @@ def read_vcf_haplotype(vcf_path: str) -> Tuple[str, List[Tuple[str, int, str, st
 
     muts.sort(key=lambda x: x[0])
     return ';'.join(m for _, m in muts), variants, reference_id
+
+
+def read_vcf_gene_status(vcf_path: str) -> Optional[str]:
+    """Return ##gene_status (FULL/PARTIAL/FULL_REALIGNED/ABSENT) from a VCF, or
+    None for VCFs written by older versions that did not record it."""
+    if not os.path.exists(vcf_path):
+        return None
+    with open(vcf_path, 'r') as f:
+        for line in f:
+            if not line.startswith('##'):
+                break
+            if line.startswith('##gene_status='):
+                return line.strip().split('=', 1)[1]
+    return None
 
 
 def collect_all_variant_rows(variants_dir: str) -> Tuple[List[Tuple[str,int,str,str]], Dict[str, List[int]]]:
@@ -540,9 +607,9 @@ def collect_all_variant_rows(variants_dir: str) -> Tuple[List[Tuple[str,int,str,
     return rows, per_consensus
 
 
-def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[Tuple[str, str, str, str]], Dict[str, int]]:
+def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[Tuple[str, str, str, str, str]], Dict[str, int]]:
     """
-    Return list of (consensus, mutations_str, aa_mutations_str, reference_id) and mapping from consensus name to row index.
+    Return list of (consensus, mutations_str, aa_mutations_str, aa_sequence, reference_id) and mapping from consensus name to row index.
 
     Args:
         variants_dir: Directory containing per-consensus VCF files
@@ -551,10 +618,10 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
 
     Returns:
         Tuple of (rows list, index dict)
-        - rows: [(name, mutations_str, aa_mutations_str, reference_id), ...]
+        - rows: [(name, mutations_str, aa_mutations_str, aa_sequence, reference_id), ...]
         - index: {consensus_name: row_index}
     """
-    rows: List[Tuple[str, str, str, str]] = []
+    rows: List[Tuple[str, str, str, str, str]] = []
     index: Dict[str, int] = {}
 
     # Determine reference mode
@@ -587,14 +654,21 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
         ref_id = vcf_ref_id if vcf_ref_id and vcf_ref_id in ref_sequences else default_ref_id
         ref = ref_sequences[ref_id]
 
-        ref_dna = str(ref)
+        # A consensus that does not contain the gene is not WT
+        if read_vcf_gene_status(vpath) == 'ABSENT':
+            rows.append((name, muts_str, 'NO_GENE', '', ref_id))
+            index[name] = len(rows) - 1
+            continue
+
+        ref_dna = str(ref).upper()
         ref_protein = translate_dna_to_protein(ref_dna)
         consensus_dna = apply_variants_to_reference(ref_dna, variants)
         consensus_protein = translate_dna_to_protein(consensus_dna)
         ref_to_cons_map = build_ref_to_consensus_map(ref_dna, variants)
 
-        aa_muts = []
+        aa_tokens: List[Tuple[int, str]] = []
         seen = set()
+        snv_codons_seen = set()
         for chrom, pos, ref_allele, alt_allele in variants:
             pos_aa = get_amino_acid_position(pos)
             if _variant_is_complex_indel(ref_allele, alt_allele):
@@ -605,24 +679,31 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
                     alt_single_protein = translate_dna_to_protein(alt_single)
                     label = format_inframe_indel_amino_acid(ref_protein, alt_single_protein) or f"indel_{pos_aa}"
                 if label not in seen:
-                    aa_muts.append(label)
+                    aa_tokens.append((pos_aa, label))
                     seen.add(label)
                 continue
 
+            if pos_aa in snv_codons_seen:
+                continue
+            snv_codons_seen.add(pos_aa)
+
             # Map this reference AA position onto consensus coordinates to avoid
-            # off-by-one AA calls downstream of indels.
+            # off-by-one AA calls downstream of indels, evaluating multi-SNV codons once.
             ref_codon = get_codon_at_position(ref_dna, pos_aa)
             cons_codon = get_consensus_codon_for_reference_aa(consensus_dna, ref_to_cons_map, pos_aa)
+            if not ref_codon or not cons_codon:
+                continue
             wt_aa = translate_codon(ref_codon)
             mut_aa = translate_codon(cons_codon)
             if wt_aa != mut_aa:
                 label = f"{wt_aa}{pos_aa}{mut_aa}"
                 if label not in seen:
-                    aa_muts.append(label)
+                    aa_tokens.append((pos_aa, label))
                     seen.add(label)
 
+        aa_muts = [tok for _, tok in sorted(aa_tokens, key=lambda x: x[0])]
         aa_muts_str = '+'.join(aa_muts) if aa_muts else 'WT'
-        rows.append((name, muts_str, aa_muts_str, ref_id))
+        rows.append((name, muts_str, aa_muts_str, consensus_protein, ref_id))
         index[name] = len(rows) - 1
     return rows, index
 
@@ -630,7 +711,7 @@ def collect_haplotype_rows(variants_dir: str, ref_seq_or_manager) -> Tuple[List[
 def find_pool_folders(pools_dir: str) -> List[str]:
     folders = []
     for entry in os.scandir(pools_dir):
-        if entry.is_dir():
+        if entry.is_dir() and not entry.name.startswith('.'):
             folders.append(entry.path)
     folders.sort()
     return folders
@@ -749,6 +830,9 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
     """
     try:
         print("Starting...", flush=True)
+        # Create the output folder up front: otherwise a missing folder only
+        # fails when writing results, after all pools have been counted
+        os.makedirs(os.path.dirname(os.path.abspath(output_csv)), exist_ok=True)
         print("Loading probe sequences...", flush=True)
         probe_fwd, probe_rev = load_probe_sequences(probe_fasta)
         print(f"Probe length: {len(probe_fwd)} bp", flush=True)
@@ -767,9 +851,28 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
         if reads not in {"paired", "single"}:
             raise ValueError("reads must be one of: paired, single")
 
+        # Determine reference mode
+        is_multi_ref = (ReferenceManager is not None and
+                       isinstance(reference_fasta_or_manager, ReferenceManager))
+        if is_multi_ref:
+            ref_seq_or_manager = reference_fasta_or_manager
+        else:
+            ref_seq_or_manager = str(SeqIO.read(reference_fasta_or_manager, "fasta").seq).upper()
+
+        # Genotype of each consensus, used to tell harmless duplicate clusters
+        # (same genotype) from conflicting ones when they share a UMI
+        print("Annotating consensus genotypes...", flush=True)
+        hap_rows, hap_index = collect_haplotype_rows(variants_dir, ref_seq_or_manager)
+        genotypes = {
+            name: (ref_id, aa_muts, aa_sequence)
+            for name, _muts, aa_muts, aa_sequence, ref_id in hap_rows
+        }
+
         print("Building UMI index (circular, both strands)...", flush=True)
-        umi_index = build_umi_index(consensus, umi_len)
-        print(f"Index contains {len(umi_index)} unique UMIs", flush=True)
+        umi_index = build_umi_index(consensus, umi_len, genotypes)
+        n_ambiguous_keys = sum(1 for v in umi_index.values() if v is AMBIGUOUS)
+        print(f"Index contains {len(umi_index)} unique UMIs "
+              f"({n_ambiguous_keys:,} shared by consensuses with different genotypes)", flush=True)
         if umi_mismatches > 0:
             print(f"UMI mismatch tolerance: {umi_mismatches}", flush=True)
             umi_list = list(umi_index.keys())
@@ -786,21 +889,10 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
         var_rows, per_consensus = collect_all_variant_rows(variants_dir)
         print(f"Found {len(var_rows)} unique variant rows across {len(per_consensus)} consensus", flush=True)
 
-        # Determine reference mode
-        is_multi_ref = (ReferenceManager is not None and
-                       isinstance(reference_fasta_or_manager, ReferenceManager))
-
         if is_multi_ref:
-            ref_manager = reference_fasta_or_manager
-            print("Loading references (multi-reference mode)...", flush=True)
-            print(ref_manager.get_reference_info(), flush=True)
-            ref_seq_or_manager = ref_manager
+            print(reference_fasta_or_manager.get_reference_info(), flush=True)
         else:
-            print("Loading reference sequence...", flush=True)
-            ref_record = SeqIO.read(reference_fasta_or_manager, "fasta")
-            ref_seq = str(ref_record.seq)
-            print(f"Reference length: {len(ref_seq)} bp", flush=True)
-            ref_seq_or_manager = ref_seq
+            print(f"Reference length: {len(ref_seq_or_manager)} bp", flush=True)
 
         print(f"Finding pool folders in: {pools_dir}", flush=True)
         pool_folders = find_pool_folders(pools_dir)
@@ -812,10 +904,27 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
         return False
 
     counts = [[0 for _ in pool_folders] for _ in range(len(var_rows))]
-    # Haplotype rows (consensus-level, preserve multi-mutations)
-    hap_rows, hap_index = collect_haplotype_rows(variants_dir, ref_seq_or_manager)
     hap_counts = [[0 for _ in pool_folders] for _ in range(len(hap_rows))]
-    metrics = {"pools": [], "global_read_count": 0, "global_umi_extracted": 0, "global_umi_matched": 0}
+    metrics = {
+        "pools": [],
+        "global_read_count": 0,
+        "global_umi_extracted": 0,
+        "global_umi_matched": 0,
+        "global_umi_ambiguous": 0,
+    }
+
+    def match_umi(umi: str) -> Optional[str]:
+        """Consensus name for a read's UMI, AMBIGUOUS, or None if unmatched."""
+        cons_name = umi_index.get(umi)
+        if cons_name is None and umi_mismatches > 0:
+            idx = find_umi_with_mismatches(
+                umi, umi_list, block_index, block_ranges, umi_mismatches, cons_list, genotypes
+            )
+            if idx == -1:
+                return AMBIGUOUS
+            if idx is not None:
+                cons_name = cons_list[idx]
+        return cons_name
 
     for j, pool in enumerate(pool_folders):
         pool_name = pool_names[j]
@@ -825,6 +934,7 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
         pool_read_count = 0
         pool_umi_extracted = 0
         pool_umi_matched = 0
+        pool_umi_ambiguous = 0
 
         if reads == "paired":
             pairs = find_r1_r2_pairs(pool)
@@ -844,9 +954,30 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                 prefix = os.path.join(pool, f"{pool_name}_pair{pair_idx+1}")
                 assembled_fastq = prefix + '.assembled.fastq'
 
-                if os.path.exists(assembled_fastq):
+                # Reuse PEAR output only if a finished run with the same inputs and
+                # settings wrote it (the parameter record is written after PEAR
+                # completes, so interrupted runs and changed settings are redone)
+                pear_params = {
+                    'r1': os.path.basename(r1), 'r1_size': os.path.getsize(r1),
+                    'r2': os.path.basename(r2), 'r2_size': os.path.getsize(r2),
+                    'q': 20, 'v': pear_min_overlap, 'p': 1.0 if pear_yolo else None,
+                }
+                params_file = prefix + '.pear_params.json'
+                previous_params = None
+                if os.path.exists(params_file):
+                    try:
+                        with open(params_file) as pf:
+                            previous_params = json.load(pf)
+                    except (OSError, ValueError):
+                        previous_params = None
+
+                if os.path.exists(assembled_fastq) and previous_params == pear_params:
                     print("    Using existing PEAR output...", flush=True)
                 else:
+                    if os.path.exists(params_file):
+                        os.remove(params_file)
+                    if os.path.exists(assembled_fastq):
+                        print("    Existing PEAR output is incomplete or used other settings; re-running PEAR", flush=True)
                     try:
                         print("    Merging with PEAR...", flush=True)
                         cmd = [
@@ -861,7 +992,10 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                             cmd.extend(['-p', '1.0'])
                             print("    (YOLO mode: p-value test disabled)", flush=True)
                         subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                        if not os.path.exists(assembled_fastq):
+                        if os.path.exists(assembled_fastq):
+                            with open(params_file, 'w') as pf:
+                                json.dump(pear_params, pf)
+                        else:
                             print("    WARNING: PEAR did not produce assembled reads; falling back to on-the-fly merge")
                             assembled_fastq = ''
                     except Exception as e:
@@ -871,6 +1005,7 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                 read_count = 0
                 umi_extracted = 0
                 umi_matched = 0
+                umi_ambiguous = 0
 
                 if assembled_fastq:
                     print("    Scanning assembled reads for UMI matches...", flush=True)
@@ -882,12 +1017,11 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                         if not umi:
                             continue
                         umi_extracted += 1
-                        cons_name = umi_index.get(umi)
-                        if not cons_name and umi_mismatches > 0:
-                            idx = find_umi_with_mismatches(umi, umi_list, block_index, block_ranges, umi_mismatches)
-                            if idx is not None:
-                                cons_name = cons_list[idx]
-                        if not cons_name:
+                        cons_name = match_umi(umi)
+                        if cons_name is None:
+                            continue
+                        if cons_name is AMBIGUOUS:
+                            umi_ambiguous += 1
                             continue
                         umi_matched += 1
                         idxs = per_consensus.get(cons_name, [])
@@ -908,12 +1042,11 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                         if not umi:
                             continue
                         umi_extracted += 1
-                        cons_name = umi_index.get(umi)
-                        if not cons_name and umi_mismatches > 0:
-                            idx = find_umi_with_mismatches(umi, umi_list, block_index, block_ranges, umi_mismatches)
-                            if idx is not None:
-                                cons_name = cons_list[idx]
-                        if not cons_name:
+                        cons_name = match_umi(umi)
+                        if cons_name is None:
+                            continue
+                        if cons_name is AMBIGUOUS:
+                            umi_ambiguous += 1
                             continue
                         umi_matched += 1
                         idxs = per_consensus.get(cons_name, [])
@@ -925,6 +1058,7 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                 pool_read_count += read_count
                 pool_umi_extracted += umi_extracted
                 pool_umi_matched += umi_matched
+                pool_umi_ambiguous += umi_ambiguous
 
                 if len(pairs) > 1:
                     print(f"\n    Pair {pair_idx+1} summary: {read_count:,} reads, {umi_extracted:,} UMIs extracted, {umi_matched:,} matched")
@@ -945,6 +1079,7 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                 read_count = 0
                 umi_extracted = 0
                 umi_matched = 0
+                umi_ambiguous = 0
 
                 print("    Scanning single-end reads for UMI matches...", flush=True)
                 for seq in read_fastq_sequences(fq):
@@ -955,12 +1090,11 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                     if not umi:
                         continue
                     umi_extracted += 1
-                    cons_name = umi_index.get(umi)
-                    if not cons_name and umi_mismatches > 0:
-                        idx = find_umi_with_mismatches(umi, umi_list, block_index, block_ranges, umi_mismatches)
-                        if idx is not None:
-                            cons_name = cons_list[idx]
-                    if not cons_name:
+                    cons_name = match_umi(umi)
+                    if cons_name is None:
+                        continue
+                    if cons_name is AMBIGUOUS:
+                        umi_ambiguous += 1
                         continue
                     umi_matched += 1
                     idxs = per_consensus.get(cons_name, [])
@@ -972,22 +1106,26 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
                 pool_read_count += read_count
                 pool_umi_extracted += umi_extracted
                 pool_umi_matched += umi_matched
+                pool_umi_ambiguous += umi_ambiguous
 
                 if len(single_files) > 1:
                     print(f"\n    File {file_idx+1} summary: {read_count:,} reads, {umi_extracted:,} UMIs extracted, {umi_matched:,} matched")
-        print(f"\n  Pool {pool_name} total: {pool_read_count:,} reads, {pool_umi_extracted:,} UMIs extracted, {pool_umi_matched:,} matched to consensus")
+        print(f"\n  Pool {pool_name} total: {pool_read_count:,} reads, {pool_umi_extracted:,} UMIs extracted, {pool_umi_matched:,} matched to consensus, "
+              f"{pool_umi_ambiguous:,} ambiguous (UMI shared by consensuses with different genotypes; not counted)")
         metrics["pools"].append(
             {
                 "pool_name": pool_name,
                 "read_count": int(pool_read_count),
                 "umi_extracted": int(pool_umi_extracted),
                 "umi_matched": int(pool_umi_matched),
+                "umi_ambiguous": int(pool_umi_ambiguous),
                 "match_rate": float(pool_umi_matched / pool_umi_extracted) if pool_umi_extracted > 0 else 0.0,
             }
         )
         metrics["global_read_count"] += int(pool_read_count)
         metrics["global_umi_extracted"] += int(pool_umi_extracted)
         metrics["global_umi_matched"] += int(pool_umi_matched)
+        metrics["global_umi_ambiguous"] += int(pool_umi_ambiguous)
 
     print(f"\nWriting output to: {output_csv}")
     with open(output_csv, 'w') as out:
@@ -1001,23 +1139,24 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
     hap_csv = str(Path(output_csv).parent / 'pool_haplotype_counts.csv')
     print(f"Writing haplotype counts to: {hap_csv}")
     with open(hap_csv, 'w') as out:
-        header = ['CONSENSUS', 'REFERENCE_ID', 'MUTATIONS', 'AA_MUTATIONS'] + pool_names
+        header = ['CONSENSUS', 'REFERENCE_ID', 'MUTATIONS', 'AA_MUTATIONS', 'AA_SEQUENCE'] + pool_names
         out.write(','.join(header) + '\n')
-        for i, (cons_name, muts, aa_muts, ref_id) in enumerate(hap_rows):
-            row = [cons_name, ref_id, muts, aa_muts] + [str(hap_counts[i][j]) for j in range(len(pool_folders))]
+        for i, (cons_name, muts, aa_muts, aa_sequence, ref_id) in enumerate(hap_rows):
+            row = [cons_name, ref_id, muts, aa_muts, aa_sequence] + [str(hap_counts[i][j]) for j in range(len(pool_folders))]
             out.write(','.join(row) + '\n')
 
     # Write counts merged on non-synonymous amino acid mutations (now includes REFERENCE_ID)
     merged_csv = str(Path(output_csv).parent / 'merged_on_nonsyn_counts.csv')
     print(f"Writing merged non-synonymous counts to: {merged_csv}")
     # Merge by (reference_id, aa_mutations) tuple to keep genes separate
-    merged: Dict[Tuple[str, str], Dict[str, object]] = {}
-    for i, (cons_name, muts, aa_muts, ref_id) in enumerate(hap_rows):
-        key = (ref_id, aa_muts)
+    merged: Dict[Tuple[str, str, str], Dict[str, object]] = {}
+    for i, (cons_name, muts, aa_muts, aa_sequence, ref_id) in enumerate(hap_rows):
+        key = (ref_id, aa_muts, aa_sequence)
         entry = merged.setdefault(key, {
             'consensus': [],
             'mutations': set(),
             'reference_id': ref_id,
+            'aa_sequence': aa_sequence,
             'counts': [0] * len(pool_folders)
         })
         entry['consensus'].append(cons_name)
@@ -1028,13 +1167,13 @@ def run_ngs_count(pools_dir: str, consensus_dir: str, variants_dir: str, probe_f
             counts_row[j] += hap_counts[i][j]
 
     with open(merged_csv, 'w') as out:
-        header = ['REFERENCE_ID', 'AA_MUTATIONS', 'CONSENSUS_IDS', 'NUC_MUTATIONS'] + pool_names
+        header = ['REFERENCE_ID', 'AA_MUTATIONS', 'AA_SEQUENCE', 'CONSENSUS_IDS', 'NUC_MUTATIONS'] + pool_names
         out.write(','.join(header) + '\n')
-        for (ref_id, aa_muts) in sorted(merged.keys()):
-            entry = merged[(ref_id, aa_muts)]
+        for (ref_id, aa_muts, aa_sequence) in sorted(merged.keys()):
+            entry = merged[(ref_id, aa_muts, aa_sequence)]
             consensus_ids = ';'.join(sorted(entry['consensus']))
             nuc_muts = ';'.join(sorted(entry['mutations'])) if entry['mutations'] else ''
-            row = [ref_id, aa_muts, consensus_ids, nuc_muts] + [str(c) for c in entry['counts']]
+            row = [ref_id, aa_muts, aa_sequence, consensus_ids, nuc_muts] + [str(c) for c in entry['counts']]
             out.write(','.join(row) + '\n')
 
     metrics["global_match_rate"] = (

@@ -108,7 +108,7 @@ def detect_barcode_id_in_consensus(
 
 def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
                               reference_id: Optional[str] = None,
-                              include_indels: bool = False,
+                              include_indels: bool = True,
                               barcode_id: Optional[str] = None):
     """
     Extract all variants from SAM alignment and create VCF.
@@ -119,154 +119,151 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
                                sequence string directly
         output_vcf: Path to output VCF file
         reference_id: Optional reference ID to include in VCF (for multi-ref mode)
+        include_indels: Whether to emit insertion/deletion variants (default: True)
+        barcode_id: Optional detected barcode label ID
 
     Returns:
         Number of variants found
     """
+    ref_header_id = None
     # Determine if we have a file path or direct sequence
     if os.path.isfile(reference_file_or_seq):
-        # Read reference sequence from file
+        # Read first reference sequence from file
+        ref_lines = []
         with open(reference_file_or_seq, 'r') as f:
-            ref_lines = [line.strip() for line in f if not line.startswith('>')]
-            ref_seq = ''.join(ref_lines)
+            for line in f:
+                if line.startswith('>'):
+                    if ref_header_id is None:
+                        ref_header_id = line[1:].strip().split()[0]
+                    elif ref_lines:
+                        break
+                else:
+                    ref_lines.append(line.strip())
+        ref_seq = ''.join(ref_lines).upper()
     else:
         # Use directly as sequence
-        ref_seq = reference_file_or_seq
-    
+        ref_seq = str(reference_file_or_seq).upper()
+
     # Read SAM alignment
-    # Use dictionary to deduplicate variants by (chr:pos:ref:alt)
+    # Keyed by (chr, pos, ref, alt) so an SNV and an indel anchored on the same
+    # base are both kept. Only the primary alignment is used.
     variants_dict = {}
-    
+    # Reference span covered by the primary alignment (1-based, inclusive);
+    # None means the gene was not found in the consensus.
+    gene_span = None
+
     with open(sam_file, 'r') as f:
         for line in f:
             if line.startswith('@'):
                 continue
-            
+
             parts = line.strip().split('\t')
             if len(parts) < 11:
                 continue
-            
-            # Check SAM flag - skip secondary alignments (flag 0x100 = 256)
-            # Only process primary alignments
+
+            # Skip unmapped (0x4), secondary (0x100) and supplementary (0x800) alignments.
             try:
                 flag = int(parts[1])
-                if flag & 0x100:  # Secondary alignment flag
+                if flag & (0x4 | 0x100 | 0x800):
                     continue
             except (ValueError, IndexError):
                 continue
-                
+
             cigar = parts[5]
-            seq = parts[9]
-            
+            seq = parts[9].upper()
+
             # Skip if CIGAR is * (unmapped)
             if cigar == '*':
                 continue
-            
-            # Parse CIGAR string to find mismatches
+
             pos = int(parts[3]) - 1  # Convert to 0-based
             seq_pos = 0
             ref_pos = pos
-            
-            # Simple CIGAR parsing (only handles M, D, I, S)
-            cigar_parts = re.findall(r'(\d+)([MDIS])', cigar)
-            
+            chrom = parts[2]
+
+            cigar_parts = re.findall(r'(\d+)([MIDNSHP=X])', cigar)
+
             for length, op in cigar_parts:
                 length = int(length)
-                
-                if op == 'M':  # Match or mismatch
-                    for i in range(length):
+
+                if op in 'M=X':  # Match or mismatch
+                    for _ in range(length):
                         if ref_pos < len(ref_seq) and seq_pos < len(seq):
                             if ref_seq[ref_pos] != seq[seq_pos]:
-                                # Found a mismatch.
-                                var_key = (parts[2], ref_pos + 1, ref_seq[ref_pos], seq[seq_pos])
-                                if var_key not in variants_dict:
-                                    variants_dict[var_key] = {
-                                        'chr': parts[2],
-                                        'pos': ref_pos + 1,  # Convert back to 1-based
-                                        'ref': ref_seq[ref_pos],
-                                        'alt': seq[seq_pos],
-                                        'qual': 30  # Default quality
-                                    }
-                            ref_pos += 1
-                            seq_pos += 1
-                
-                elif op == 'D':  # Deletion in read (insertion in reference)
+                                key = (chrom, ref_pos + 1, ref_seq[ref_pos], seq[seq_pos])
+                                variants_dict.setdefault(key, {
+                                    'chr': chrom,
+                                    'pos': ref_pos + 1,
+                                    'ref': ref_seq[ref_pos],
+                                    'alt': seq[seq_pos],
+                                    'qual': 30
+                                })
+                        ref_pos += 1
+                        seq_pos += 1
+
+                elif op in 'DN':  # Deletion from the reference
                     if include_indels and ref_pos < len(ref_seq):
                         deleted = ref_seq[ref_pos:ref_pos + length]
                         if deleted:
                             if ref_pos > 0:
-                                # Standard VCF anchored deletion.
-                                anchor = ref_seq[ref_pos - 1]
-                                var_pos = ref_pos  # 1-based anchor position
-                                ref_allele = anchor + deleted
-                                alt_allele = anchor
+                                vpos = ref_pos  # 1-based position of preceding anchor base
+                                vref = ref_seq[ref_pos - 1] + deleted
+                                valt = ref_seq[ref_pos - 1]
+                            elif ref_pos + length < len(ref_seq):
+                                # Deletion at the first base: anchor on the following base
+                                vpos = 1
+                                vref = deleted + ref_seq[ref_pos + length]
+                                valt = ref_seq[ref_pos + length]
                             else:
-                                # Deletion at start: anchor to following base.
-                                if ref_pos + length < len(ref_seq):
-                                    anchor = ref_seq[ref_pos + length]
-                                    var_pos = 1
-                                    ref_allele = deleted + anchor
-                                    alt_allele = anchor
-                                else:
-                                    # Entire reference deleted or malformed alignment; skip.
-                                    anchor = None
-                            if anchor is not None:
-                                var_key = (parts[2], var_pos, ref_allele, alt_allele)
-                                if var_key not in variants_dict:
-                                    variants_dict[var_key] = {
-                                        'chr': parts[2],
-                                        'pos': var_pos,
-                                        'ref': ref_allele,
-                                        'alt': alt_allele,
-                                        'qual': 30
-                                    }
-                    # Always advance reference for deletion.
+                                vpos = None
+                            if vpos is not None:
+                                key = (chrom, vpos, vref, valt)
+                                variants_dict.setdefault(key, {
+                                    'chr': chrom, 'pos': vpos, 'ref': vref, 'alt': valt, 'qual': 30
+                                })
                     ref_pos += length
-                
-                elif op == 'I':  # Insertion in read (deletion in reference)
-                    if include_indels and seq_pos + length <= len(seq) and len(ref_seq) > 0:
+
+                elif op == 'I':  # Insertion relative to the reference
+                    # Insertions before the first or after the last gene base are flank.
+                    if include_indels and 0 < ref_pos < len(ref_seq) and seq_pos + length <= len(seq):
                         inserted = seq[seq_pos:seq_pos + length]
                         if inserted:
-                            if ref_pos > 0:
-                                # Standard VCF anchored insertion.
-                                anchor = ref_seq[ref_pos - 1]
-                                var_pos = ref_pos  # 1-based anchor position
-                                ref_allele = anchor
-                                alt_allele = anchor + inserted
-                            else:
-                                # Insertion at start: anchor to first base.
-                                anchor = ref_seq[0]
-                                var_pos = 1
-                                ref_allele = anchor
-                                alt_allele = inserted + anchor
-                            var_key = (parts[2], var_pos, ref_allele, alt_allele)
-                            if var_key not in variants_dict:
-                                variants_dict[var_key] = {
-                                    'chr': parts[2],
-                                    'pos': var_pos,
-                                    'ref': ref_allele,
-                                    'alt': alt_allele,
-                                    'qual': 30
-                                }
-                    # Always advance read for insertion.
+                            vref = ref_seq[ref_pos - 1]
+                            key = (chrom, ref_pos, vref, vref + inserted)
+                            variants_dict.setdefault(key, {
+                                'chr': chrom, 'pos': ref_pos, 'ref': vref,
+                                'alt': vref + inserted, 'qual': 30
+                            })
                     seq_pos += length
-                
+
                 elif op == 'S':  # Soft clip
-                    # Skip read positions
                     seq_pos += length
-    
+                # H and P consume neither sequence
+
+            gene_span = (pos + 1, ref_pos)
+
     # Convert dictionary to sorted list
-    variants = sorted(variants_dict.values(), key=lambda x: (x['chr'], x['pos']))
-    
+    variants = sorted(variants_dict.values(), key=lambda x: (x['chr'], x['pos'], len(x['ref']), len(x['alt'])))
+
+    effective_ref_id = reference_id or ref_header_id
+
     # Write VCF
     with open(output_vcf, 'w') as f:
-        # VCF header
         f.write("##fileformat=VCFv4.2\n")
-        # Include reference info - use ID if available, otherwise file path if it's a file
-        if reference_id:
-            f.write(f"##reference={reference_id}\n")
+        if effective_ref_id:
+            f.write(f"##reference={effective_ref_id}\n")
         elif os.path.isfile(reference_file_or_seq):
             f.write(f"##reference={reference_file_or_seq}\n")
+        if barcode_id:
+            f.write(f"##barcode={barcode_id}\n")
+        # Record whether/where the gene was found, so downstream steps can
+        # tell a WT consensus from one that does not contain the gene.
+        if gene_span is None:
+            f.write("##gene_status=ABSENT\n")
+        else:
+            status = "FULL" if gene_span == (1, len(ref_seq)) else "PARTIAL"
+            f.write(f"##gene_status={status}\n")
+            f.write(f"##gene_span={gene_span[0]}-{gene_span[1]}\n")
         f.write("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth\">\n")
         f.write("##INFO=<ID=AD,Number=R,Type=Integer,Description=\"Allelic Depth\">\n")
         f.write("##INFO=<ID=REFERENCE_ID,Number=1,Type=String,Description=\"Reference template ID\">\n")
@@ -276,7 +273,6 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
         f.write("##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth\">\n")
         f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n")
 
-        # Write variants with REFERENCE_ID in INFO field
         for var in variants:
             info_field = "DP=1"
             if reference_id:
@@ -285,14 +281,163 @@ def extract_variants_from_sam(sam_file, reference_file_or_seq, output_vcf,
                 info_field += f";BARCODE_ID={barcode_id}"
             f.write(f"{var['chr']}\t{var['pos']}\t.\t{var['ref']}\t{var['alt']}\t"
                    f"{var['qual']}\tPASS\t{info_field}\tGT:AD:DP\t1/1:0,1:1\n")
-    
+
     return len(variants)
+
+
+def _read_gene_status(vcf_file):
+    with open(vcf_file) as f:
+        for line in f:
+            if not line.startswith('##'):
+                break
+            if line.startswith('##gene_status='):
+                return line.strip().split('=', 1)[1]
+    return None
+
+
+def realign_partial_globally(
+    consensus_file,
+    ref_seq,
+    vcf_file,
+    reference_id: Optional[str] = None,
+    include_indels: bool = True,
+    barcode_id: Optional[str] = None,
+):
+    """Rescue consensuses where minimap2's primary alignment does not span
+    the whole gene (status PARTIAL).
+
+    minimap2 clips or splits alignments around large deletions and sometimes
+    around clustered mismatches, so variants outside the aligned span were
+    silently treated as WT. Here the full reference is aligned end-to-end
+    against the consensus (consensus flanks free, both strands) and the VCF is
+    rewritten. If even this alignment is poor, the gene is marked ABSENT.
+    """
+    from Bio import Align
+    from Bio.Seq import Seq
+
+    with open(consensus_file) as f:
+        cons = ''.join(l.strip() for l in f if not l.startswith('>')).upper()
+    ref_seq = ref_seq.upper()
+
+    aligner = Align.PairwiseAligner()
+    aligner.mode = 'global'
+    aligner.match_score = 2
+    aligner.mismatch_score = -3
+    aligner.open_gap_score = -6
+    aligner.extend_gap_score = -1
+    try:  # Biopython >= 1.86 names
+        aligner.end_deletion_score = 0     # consensus flanks around the gene are free
+        aligner.end_insertion_score = -6   # unaligned gene ends are penalised
+    except AttributeError:
+        aligner.query_end_gap_score = 0
+        aligner.target_end_gap_score = -6
+
+    best = None
+    for seq in (cons, str(Seq(cons).reverse_complement())):
+        aln = aligner.align(seq, ref_seq)[0]
+        if best is None or aln.score > best[0].score:
+            best = (aln, seq)
+    aln, seq = best
+
+    variants = []
+    if aln.score >= len(ref_seq):
+        t_blocks, q_blocks = aln.aligned  # target = consensus, query = reference
+        if include_indels and q_blocks[0][0] > 0:  # gene start missing: deletion anchored on next base
+            n = q_blocks[0][0]
+            if n < len(ref_seq):
+                variants.append((1, ref_seq[:n + 1], ref_seq[n]))
+        for i in range(len(t_blocks)):
+            ts, te = t_blocks[i]
+            qs, qe = q_blocks[i]
+            for k in range(qe - qs):
+                if seq[ts + k] != ref_seq[qs + k]:
+                    variants.append((qs + k + 1, ref_seq[qs + k], seq[ts + k]))
+            if include_indels and i + 1 < len(t_blocks):
+                dq = q_blocks[i + 1][0] - qe
+                dt = t_blocks[i + 1][0] - te
+                if dq > 0:
+                    variants.append((qe, ref_seq[qe - 1:qe + dq], ref_seq[qe - 1]))
+                if dt > 0:
+                    anchor = qe + dq
+                    variants.append((anchor, ref_seq[anchor - 1], ref_seq[anchor - 1] + seq[te:te + dt]))
+        if include_indels and q_blocks[-1][1] < len(ref_seq):  # gene end missing
+            qe = q_blocks[-1][1]
+            if qe > 0:
+                variants.append((qe, ref_seq[qe - 1:], ref_seq[qe - 1]))
+        status = 'FULL_REALIGNED'
+    else:
+        status = 'ABSENT'
+
+    header_ref_id = None
+    with open(vcf_file) as f:
+        header = []
+        for l in f:
+            if not l.startswith('#'):
+                break
+            if l.startswith('##reference='):
+                header_ref_id = l.strip().split('=', 1)[1]
+            header.append(l)
+
+    chrom = reference_id or header_ref_id or 'reference'
+    with open(vcf_file, 'w') as f:
+        for l in header:
+            if l.startswith('##gene_status='):
+                l = f"##gene_status={status}\n##minimap2_gene_status=PARTIAL\n"
+            elif l.startswith('##gene_span=') and status == 'ABSENT':
+                continue
+            f.write(l)
+        for pos, r, a in sorted(variants, key=lambda x: (x[0], len(x[1]), len(x[2]))):
+            info = "DP=1"
+            if reference_id:
+                info += f";REFERENCE_ID={reference_id}"
+            if barcode_id:
+                info += f";BARCODE_ID={barcode_id}"
+            f.write(f"{chrom}\t{pos}\t.\t{r}\t{a}\t30\tPASS\t{info}\tGT:AD:DP\t1/1:0,1:1\n")
+    return len(variants)
+
+
+def _vcf_is_complete(vcf_file):
+    """True if a VCF was fully written (it has the #CHROM column header)."""
+    try:
+        with open(vcf_file) as f:
+            return any(line.startswith('#CHROM') for line in f)
+    except OSError:
+        return False
+
+
+def is_vcf_up_to_date(vcf_file, consensus_file):
+    """A VCF can be reused only if it is complete and not older than its consensus."""
+    return (os.path.exists(vcf_file)
+            and _vcf_is_complete(vcf_file)
+            and os.path.getmtime(vcf_file) >= os.path.getmtime(consensus_file))
+
+
+def _write_absent_vcf(vcf_file, reference_id, barcode_id: Optional[str] = None):
+    """VCF for a consensus that matches no reference (e.g. an insert-less plasmid)."""
+    with open(vcf_file, 'w') as f:
+        f.write("##fileformat=VCFv4.2\n")
+        f.write(f"##reference={reference_id}\n")
+        if barcode_id:
+            f.write(f"##barcode={barcode_id}\n")
+        f.write("##gene_status=ABSENT\n")
+        f.write("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth\">\n")
+        f.write("##INFO=<ID=REFERENCE_ID,Number=1,Type=String,Description=\"Reference template ID\">\n")
+        f.write("##INFO=<ID=BARCODE_ID,Number=1,Type=String,Description=\"Barcode label ID\">\n")
+        f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n")
+
+
+def _run_minimap2(reference_fasta, consensus_file, sam_file):
+    minimap2_cmd = ["minimap2", "-ax", "map-ont", "-t", "1", reference_fasta, consensus_file]
+    with open(sam_file, 'w') as sam_out:
+        subprocess.run(minimap2_cmd, check=True, stdout=sam_out,
+                       stderr=subprocess.PIPE, text=True)
+
 
 def align_and_call_variants_sensitive(
     consensus_file,
     reference_file_or_manager,
     output_dir,
-    include_indels: bool = False,
+    include_indels: bool = True,
     barcode_id: Optional[str] = None,
 ):
     """
@@ -303,145 +448,120 @@ def align_and_call_variants_sensitive(
         reference_file_or_manager: Either a path to reference FASTA file (single ref mode)
                                    or a ReferenceManager instance (multi-ref mode)
         output_dir: Output directory for VCF files
+        include_indels: Whether to include insertion/deletion calls (default: True)
+        barcode_id: Optional detected barcode label ID
 
     Returns:
         VCF file path on success, or error message string on failure.
         In multi-ref mode, also stores reference_id in the VCF INFO field.
     """
+    consensus_name = Path(consensus_file).stem
+    vcf_file = os.path.join(output_dir, f"{consensus_name}.vcf")
+    # Write to a temporary name and rename when done, so an interrupted run
+    # never leaves a truncated VCF that a rerun would reuse.
+    partial_vcf = vcf_file + ".partial"
+    sam_file = os.path.join(output_dir, f"{consensus_name}.sam")
+    ref_temp_file = None
     try:
-        consensus_name = Path(consensus_file).stem
-        vcf_file = os.path.join(output_dir, f"{consensus_name}.vcf")
+        with open(consensus_file, 'r') as f:
+            consensus_seq = ''.join(line.strip() for line in f if not line.startswith('>'))
+        # An empty consensus means consensus generation failed; the genotype is
+        # unknown, so don't report it as WT or as gene-absent (this also removes
+        # VCFs that earlier versions wrote for such consensuses).
+        if not consensus_seq:
+            if os.path.exists(vcf_file):
+                os.remove(vcf_file)
+            return f"Empty consensus for {consensus_name} (consensus generation failed)"
 
-        # Skip if VCF already exists
-        if os.path.exists(vcf_file):
+        # Reuse a finished VCF; redo missing, truncated or stale ones
+        if is_vcf_up_to_date(vcf_file, consensus_file):
             return vcf_file
+        if os.path.exists(vcf_file):
+            os.remove(vcf_file)
 
         # Determine reference mode
         is_multi_ref = (ReferenceManager is not None and
                        isinstance(reference_file_or_manager, ReferenceManager))
 
-        # Multi-reference mode: identify best reference first
         if is_multi_ref:
             ref_manager = reference_file_or_manager
-            # Read consensus sequence for reference identification
-            with open(consensus_file, 'r') as f:
-                lines = [line.strip() for line in f if not line.startswith('>')]
-                consensus_seq = ''.join(lines)
-
-            # Identify best matching reference
             best_ref_id, score, is_ambiguous = ref_manager.identify_best_reference(consensus_seq)
 
             if best_ref_id == "UNASSIGNED":
-                return f"No good reference match for {consensus_name} (score: {score})"
-
-            # Get the reference sequence for this consensus
-            ref_seq = ref_manager.get_reference_sequence(best_ref_id)
-
-            # Create temp reference file for minimap2
-            ref_temp_file = ref_manager.get_reference_file(best_ref_id)
-            try:
-                # Step 1: Align consensus to identified reference using minimap2
-                sam_file = os.path.join(output_dir, f"{consensus_name}.sam")
-
-                minimap2_cmd = [
-                    "minimap2",
-                    "-ax", "map-ont",
-                    "-t", "1",
-                    ref_temp_file,
-                    consensus_file
-                ]
-
-                with open(sam_file, 'w') as sam_out:
-                    subprocess.run(minimap2_cmd, check=True, stdout=sam_out,
-                                 stderr=subprocess.PIPE, text=True)
-
-                # Step 2: Extract variants - pass reference sequence and ID directly
-                variant_count = extract_variants_from_sam(
+                # Matches no reference, e.g. an insert-less plasmid: report it as
+                # gene-absent instead of dropping it.
+                _write_absent_vcf(partial_vcf, "UNASSIGNED", barcode_id=barcode_id)
+            else:
+                ref_seq = ref_manager.get_reference_sequence(best_ref_id)
+                ref_temp_file = ref_manager.get_reference_file(best_ref_id)
+                _run_minimap2(ref_temp_file, consensus_file, sam_file)
+                extract_variants_from_sam(
                     sam_file,
                     ref_seq,
-                    vcf_file,
+                    partial_vcf,
                     reference_id=best_ref_id,
                     include_indels=include_indels,
                     barcode_id=barcode_id,
                 )
-
-                # Clean up intermediate files
-                os.remove(sam_file)
-
-            finally:
-                # Clean up temp reference file
-                if ref_temp_file and os.path.exists(ref_temp_file):
-                    os.remove(ref_temp_file)
-
-            if variant_count == 0:
-                # Still write a minimal VCF with reference info for WT
-                _write_empty_vcf_with_ref(vcf_file, best_ref_id, barcode_id=barcode_id)
-                return vcf_file
-
-            return vcf_file
-
+                if _read_gene_status(partial_vcf) == 'PARTIAL':
+                    realign_partial_globally(
+                        consensus_file,
+                        ref_seq,
+                        partial_vcf,
+                        reference_id=best_ref_id,
+                        include_indels=include_indels,
+                        barcode_id=barcode_id,
+                    )
         else:
             # Single reference mode (backward compatible)
             reference_file = reference_file_or_manager
-
-            # Step 1: Align consensus to reference using minimap2
-            sam_file = os.path.join(output_dir, f"{consensus_name}.sam")
-
-            # Run minimap2 alignment
-            minimap2_cmd = [
-                "minimap2",
-                "-ax", "map-ont",
-                "-t", "1",
-                reference_file,
-                consensus_file
-            ]
-
-            with open(sam_file, 'w') as sam_out:
-                subprocess.run(minimap2_cmd, check=True, stdout=sam_out,
-                             stderr=subprocess.PIPE, text=True)
-
-            # Step 2: Extract variants directly from SAM
-            variant_count = extract_variants_from_sam(
+            _run_minimap2(reference_file, consensus_file, sam_file)
+            extract_variants_from_sam(
                 sam_file,
                 reference_file,
-                vcf_file,
+                partial_vcf,
                 include_indels=include_indels,
                 barcode_id=barcode_id,
             )
+            if _read_gene_status(partial_vcf) == 'PARTIAL':
+                ref_lines = []
+                seen_header = False
+                with open(reference_file) as rf:
+                    for l in rf:
+                        if l.startswith('>'):
+                            if seen_header and ref_lines:
+                                break
+                            seen_header = True
+                        else:
+                            ref_lines.append(l.strip())
+                ref_str = ''.join(ref_lines)
+                realign_partial_globally(
+                    consensus_file,
+                    ref_str,
+                    partial_vcf,
+                    include_indels=include_indels,
+                    barcode_id=barcode_id,
+                )
 
-            # Clean up intermediate files
-            os.remove(sam_file)
-
-            if variant_count == 0:
-                return f"No variants found for {consensus_name}"
-
-            return vcf_file
+        os.replace(partial_vcf, vcf_file)
+        return vcf_file
 
     except Exception as e:
         return f"Error processing {consensus_name}: {str(e)}"
+    finally:
+        for path in (partial_vcf, sam_file, ref_temp_file):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
-
-def _write_empty_vcf_with_ref(vcf_file: str, reference_id: str, barcode_id: Optional[str] = None) -> None:
-    """Write a minimal VCF file with reference/barcode info for WT consensus (no variants)."""
-    with open(vcf_file, 'w') as f:
-        f.write("##fileformat=VCFv4.2\n")
-        f.write(f"##reference={reference_id}\n")
-        f.write("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth\">\n")
-        f.write("##INFO=<ID=REFERENCE_ID,Number=1,Type=String,Description=\"Reference template ID\">\n")
-        f.write("##INFO=<ID=BARCODE_ID,Number=1,Type=String,Description=\"Barcode label ID\">\n")
-        f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n")
-        # Write a single placeholder entry marking this as WT for this reference
-        # Using position 0 as a marker (will be filtered out in downstream processing)
-        info = f"REFERENCE_ID={reference_id}"
-        if barcode_id:
-            info += f";BARCODE_ID={barcode_id}"
-        f.write(f"{reference_id}\t0\t.\t.\t.\t.\tWT\t{info}\t.\t.\n")
 
 def process_consensus_file_sensitive(
     consensus_file,
     reference_file,
     output_dir,
-    include_indels: bool = False,
+    include_indels: bool = True,
     barcode_sequences: Optional[dict] = None,
     barcode_mismatches: int = 0,
 ):
@@ -479,7 +599,7 @@ def combine_vcf_files(vcf_dir, output_vcf):
     """
     Combine all VCF files into a single VCF with one entry per consensus.
 
-    Preserves REFERENCE_ID from individual VCFs (for multi-reference mode).
+    Preserves REFERENCE_ID and BARCODE_ID from individual VCFs.
     """
     try:
         # Get list of VCF files
@@ -487,8 +607,10 @@ def combine_vcf_files(vcf_dir, output_vcf):
         for file in os.listdir(vcf_dir):
             if file.startswith('.'):
                 continue
-            if file.endswith('.vcf'):
-                vcf_files.append(os.path.join(vcf_dir, file))
+            path = os.path.join(vcf_dir, file)
+            # The combined VCF itself may live in the same folder
+            if file.endswith('.vcf') and os.path.abspath(path) != os.path.abspath(output_vcf):
+                vcf_files.append(path)
 
         if not vcf_files:
             print("No VCF files found to combine")
@@ -504,6 +626,8 @@ def combine_vcf_files(vcf_dir, output_vcf):
             outfile.write("##INFO=<ID=VARIANT_COUNT,Number=1,Type=Integer,Description=\"Number of variants in this consensus\">\n")
             outfile.write("##INFO=<ID=REFERENCE_ID,Number=1,Type=String,Description=\"Reference template ID\">\n")
             outfile.write("##INFO=<ID=BARCODE_ID,Number=1,Type=String,Description=\"Barcode label ID\">\n")
+            outfile.write("##INFO=<ID=WT,Number=0,Type=Flag,Description=\"Marker: consensus has no variants\">\n")
+            outfile.write("##INFO=<ID=GENE_ABSENT,Number=0,Type=Flag,Description=\"Marker: consensus does not contain the gene\">\n")
             outfile.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
 
             # Process each VCF file
@@ -511,56 +635,78 @@ def combine_vcf_files(vcf_dir, output_vcf):
                 cluster_name = Path(vcf_file).stem
 
                 try:
-                    # Read VCF file and extract variants and reference ID
+                    # Read VCF file and extract variants, reference ID, barcode ID, and gene status
                     reference_id = None
                     barcode_id = None
+                    gene_status = None
                     variants = []
                     is_wt = False
 
                     with open(vcf_file, 'r') as infile:
                         for line in infile:
                             if line.startswith('##reference='):
-                                # Extract reference ID from header
                                 reference_id = line.strip().split('=', 1)[1]
+                            elif line.startswith('##barcode='):
+                                barcode_id = line.strip().split('=', 1)[1]
+                            elif line.startswith('##gene_status='):
+                                gene_status = line.strip().split('=', 1)[1]
                             elif line.startswith('#') or line.strip() == '':
                                 continue
                             else:
                                 parts = line.strip().split('\t')
                                 if len(parts) >= 8:
-                                    # Check for WT marker entries (position 0)
-                                    if parts[1] == '0' and parts[6] == 'WT':
-                                        # Extract REFERENCE_ID from WT marker
+                                    # Check for legacy WT / NO_GENE marker entries (position 0)
+                                    if parts[1] == '0' and parts[6] in ('WT', 'NO_GENE'):
                                         for info_item in parts[7].split(';'):
                                             if info_item.startswith('REFERENCE_ID='):
                                                 reference_id = info_item.split('=')[1]
                                             elif info_item.startswith('BARCODE_ID='):
                                                 barcode_id = info_item.split('=')[1]
-                                        is_wt = True
+                                        if parts[6] == 'WT':
+                                            is_wt = True
+                                        else:
+                                            gene_status = 'ABSENT'
                                         continue
 
-                                    # Add cluster information to INFO field
                                     info_parts = parts[7].split(';')
                                     info_parts.append(f"CLUSTER={cluster_name}")
 
-                                    # Ensure REFERENCE_ID is present if we know it
                                     has_ref_id = any(p.startswith('REFERENCE_ID=') for p in info_parts)
                                     if reference_id and not has_ref_id:
                                         info_parts.append(f"REFERENCE_ID={reference_id}")
 
+                                    has_bc_id = any(p.startswith('BARCODE_ID=') for p in info_parts)
+                                    if barcode_id and not has_bc_id:
+                                        info_parts.append(f"BARCODE_ID={barcode_id}")
+
                                     parts[7] = ';'.join(info_parts)
-                                    variants.append('\t'.join(parts[:8]))  # Only first 8 columns
+                                    variants.append('\t'.join(parts[:8]))
 
                     # Write variants to combined VCF
                     for variant in variants:
                         outfile.write(variant + '\n')
 
                     # For WT clusters (no variants), write a WT marker entry
-                    # so the analysis stage knows about this cluster and its reference
-                    if not variants and is_wt and reference_id:
-                        wt_info = f"CLUSTER={cluster_name};REFERENCE_ID={reference_id};WT=true"
+                    # so the analysis stage knows about this cluster and its reference/barcode.
+                    # Gene-absent consensuses have no variants either but are not WT.
+                    if not variants and (is_wt or gene_status != 'ABSENT'):
+                        wt_parts = [f"CLUSTER={cluster_name}"]
+                        if reference_id:
+                            wt_parts.append(f"REFERENCE_ID={reference_id}")
+                        wt_parts.append("WT=true")
                         if barcode_id:
-                            wt_info += f";BARCODE_ID={barcode_id}"
-                        outfile.write(f"{reference_id}\t0\t.\t.\t.\t.\tWT\t{wt_info}\n")
+                            wt_parts.append(f"BARCODE_ID={barcode_id}")
+                        wt_info = ';'.join(wt_parts)
+                        outfile.write(f"{reference_id or 'reference'}\t0\t.\t.\t.\t.\tWT\t{wt_info}\n")
+                    elif not variants and gene_status == 'ABSENT':
+                        absent_parts = [f"CLUSTER={cluster_name}"]
+                        if reference_id:
+                            absent_parts.append(f"REFERENCE_ID={reference_id}")
+                        absent_parts.append("GENE_ABSENT=true")
+                        if barcode_id:
+                            absent_parts.append(f"BARCODE_ID={barcode_id}")
+                        absent_info = ';'.join(absent_parts)
+                        outfile.write(f"{reference_id or 'reference'}\t0\t.\t.\t.\t.\tNO_GENE\t{absent_info}\n")
 
                 except Exception as e:
                     print(f"Error processing {vcf_file}: {e}")

@@ -29,17 +29,23 @@ except ImportError:
 
 warnings.filterwarnings('ignore')
 
+CSV_NA_REP = "#NA"
+
 # Set style
 sns.set_style("whitegrid")
 plt.rcParams['figure.dpi'] = 100
 plt.rcParams['savefig.dpi'] = 300
 
 
+FRAMESHIFT_TOKEN_RE = re.compile(r'(?:frameshift[_-]?\d*|[A-Z*]\d+fs)$')
+UPSTREAM_INFRAME_RE = re.compile(r'([A-Z*])(\d+)(del|ins)(\d+)aa$')
+
+
 def parse_aa_mutations(aa_mut_str: str) -> List[Tuple[str, int, str]]:
     """Parse AA mutation string like 'S45F+Y76P' into list of (wt, pos, mut) tuples.
-    Returns empty list for 'WT'. Indel/complex tokens are skipped.
+    Returns empty list for 'WT' or 'NO_GENE'. Indel/complex tokens are skipped.
     """
-    if aa_mut_str == 'WT' or not aa_mut_str:
+    if not isinstance(aa_mut_str, str) or aa_mut_str in ('WT', 'NO_GENE') or not aa_mut_str:
         return []
     mutations: List[Tuple[str, int, str]] = []
     for token in split_aa_mutation_tokens(aa_mut_str):
@@ -52,9 +58,14 @@ def parse_aa_mutations(aa_mut_str: str) -> List[Tuple[str, int, str]]:
 
 def split_aa_mutation_tokens(aa_mut_str: str) -> List[str]:
     """Split AA mutation string into per-event tokens."""
-    if aa_mut_str == 'WT' or not aa_mut_str:
+    if not isinstance(aa_mut_str, str) or aa_mut_str in ('WT', 'NO_GENE') or not aa_mut_str:
         return []
     return [tok for tok in aa_mut_str.split('+') if tok]
+
+
+def has_frameshift(aa_mut_str: str) -> bool:
+    """Return True if the variant carries a frameshifting indel token."""
+    return any(bool(FRAMESHIFT_TOKEN_RE.fullmatch(tok)) for tok in split_aa_mutation_tokens(aa_mut_str))
 
 
 def _levenshtein_distance(a: str, b: str) -> int:
@@ -80,6 +91,15 @@ def _levenshtein_distance(a: str, b: str) -> int:
 
 def _token_wt_mut(token: str) -> Tuple[str, str]:
     """Extract WT and mutant AA segments for one token."""
+    if FRAMESHIFT_TOKEN_RE.fullmatch(token):
+        return "X", ""
+
+    upstream_inframe = UPSTREAM_INFRAME_RE.fullmatch(token)
+    if upstream_inframe:
+        _, _, kind, n_aa = upstream_inframe.groups()
+        count = max(1, int(n_aa))
+        return ("X" * count, "") if kind == "del" else ("", "X" * count)
+
     del_match = re.fullmatch(r'([A-Z*]+)(\d+)del([A-Z*]*)', token)
     if del_match:
         wt, _, mut = del_match.groups()
@@ -94,10 +114,6 @@ def _token_wt_mut(token: str) -> Tuple[str, str]:
     if sub_or_legacy_match:
         wt, _, mut = sub_or_legacy_match.groups()
         return wt, mut
-
-    frameshift_match = re.fullmatch(r'frameshift[_-]?(\d+)?', token)
-    if frameshift_match:
-        return "X", ""
 
     return "", ""
 
@@ -226,12 +242,14 @@ def extract_epistasis_event_labels(aa_mut_str: str) -> List[str]:
 
 def aa_mutation_has_stop(aa_mut_str: str) -> bool:
     """Return True if any token explicitly introduces/contains a stop codon marker."""
-    return '*' in aa_mut_str
+    return isinstance(aa_mut_str, str) and '*' in aa_mut_str
 
 
 def token_has_indel_event(token: str) -> bool:
     """Return True if token represents an insertion/deletion/frameshift event."""
-    if re.search(r'frameshift|ins|del', token, re.IGNORECASE):
+    if FRAMESHIFT_TOKEN_RE.fullmatch(token) or UPSTREAM_INFRAME_RE.fullmatch(token):
+        return True
+    if re.search(r'frameshift|ins|del|indel', token, re.IGNORECASE):
         return True
     parsed = _token_core_parts(token)
     if not parsed:
@@ -262,6 +280,370 @@ def is_proline(mut: Tuple[str, int, str]) -> bool:
     return mut[2] == 'P'
 
 
+def _prepare_fitness_dataframe(
+    input_csv: str,
+    output_dir: str,
+    input_pools: List[str],
+    output_pools: List[str],
+    min_input: int = 10,
+    aa_filter: Optional[str] = None,
+    group_by_reference: bool = False,
+    error_model: str = "bootstrap",
+    error_model_config: Optional[str] = None,
+    fit_error_model: Optional[bool] = None,
+    error_model_bootstraps: Optional[int] = None,
+    single_rep_mode: str = "fallback",
+    report_html: bool = True,
+    report_html_path: Optional[str] = None,
+    random_seed: int = 42,
+    stage_metrics_json: Optional[str] = None,
+    attribution_scale: str = "both",
+    shrinkage: str = "none",
+    shrinkage_prior_mean: float = 0.0,
+    shrinkage_prior_var: float = 1.0,
+    diagnostics_distance: str = "hamming",
+    pseudocounts: float = 1e-10,
+    pseudocount: Optional[float] = None,
+) -> Tuple[Optional[pd.DataFrame], List[str], Optional[str], Optional[str], bool]:
+    """Build the fitness analysis dataframe and save core tabular outputs."""
+    if pseudocount is not None:
+        pseudocounts = pseudocount
+    if len(input_pools) != len(output_pools):
+        print(f"ERROR: Number of input pools ({len(input_pools)}) must match output pools ({len(output_pools)})")
+        return None, [], None, None, False
+
+    print(f"Input pools: {input_pools}")
+    print(f"Output pools: {output_pools}")
+    print(f"Min input threshold: {min_input}")
+    print(f"Group by reference: {group_by_reference}")
+    print(f"Error model: {error_model}")
+    print(f"Diagnostics distance: {diagnostics_distance}")
+    print(f"Pseudocounts: {pseudocounts}")
+
+    if pseudocounts < 0:
+        print(f"ERROR: pseudocounts must be >= 0, got {pseudocounts}")
+        return None, [], None, None, False
+
+    print(f"\nLoading data from: {input_csv}")
+    df = pd.read_csv(input_csv)
+    print(f"Loaded {len(df)} rows")
+
+    has_reference_id = 'REFERENCE_ID' in df.columns
+    if has_reference_id:
+        unique_refs = df['REFERENCE_ID'].unique()
+        print(f"Found {len(unique_refs)} reference templates: {', '.join(sorted(unique_refs))}")
+        for ref_id in sorted(unique_refs):
+            ref_count = len(df[df['REFERENCE_ID'] == ref_id])
+            print(f"  {ref_id}: {ref_count:,} rows")
+    elif group_by_reference:
+        print("WARNING: --group_by_reference specified but REFERENCE_ID column not found in data")
+        print("         Proceeding without reference grouping")
+        group_by_reference = False
+
+    metadata_cols = ['AA_MUTATIONS', 'AA_SEQUENCE', 'CONSENSUS_IDS', 'NUC_MUTATIONS', 'REFERENCE_ID']
+    all_pool_cols = [col for col in df.columns if col not in metadata_cols]
+    for pool in input_pools + output_pools:
+        if pool not in all_pool_cols:
+            print(f"ERROR: Pool '{pool}' not found in CSV. Available pools: {all_pool_cols}")
+            return None, [], None, None, False
+
+    print(f"\nFiltering by min_input threshold ({min_input})...")
+    input_mask = df[input_pools].min(axis=1) >= min_input
+    df_filtered = df[input_mask].copy()
+    print(f"Kept {len(df_filtered)} rows after filtering (removed {len(df) - len(df_filtered)})")
+    if len(df_filtered) == 0:
+        print("ERROR: No rows remain after filtering!")
+        return None, [], None, None, False
+
+    print("\nCalculating relative frequencies...")
+    for pool in input_pools + output_pools:
+        total = df_filtered[pool].sum()
+        if total > 0:
+            df_filtered[f'rel_{pool}'] = df_filtered[pool] / total
+        else:
+            df_filtered[f'rel_{pool}'] = 0.0
+
+    print("\nCalculating fitness (log ratios)...")
+    fitness_cols = []
+    for i, (in_pool, out_pool) in enumerate(zip(input_pools, output_pools)):
+        rel_in = df_filtered[f'rel_{in_pool}']
+        rel_out = df_filtered[f'rel_{out_pool}']
+        fitness_col = f'fitness_{i+1}'
+        if pseudocounts == 0:
+            valid_mask = (rel_in > 0) & (rel_out > 0)
+            df_filtered[fitness_col] = np.nan
+            df_filtered.loc[valid_mask, fitness_col] = np.log(rel_out[valid_mask] / rel_in[valid_mask])
+            invalid_count = int((~valid_mask).sum())
+            if invalid_count:
+                print(f"  {in_pool} -> {out_pool}: {fitness_col} ({invalid_count} undefined values written as {CSV_NA_REP})")
+            else:
+                print(f"  {in_pool} -> {out_pool}: {fitness_col}")
+        else:
+            ratio = (rel_out + pseudocounts) / (rel_in + pseudocounts)
+            df_filtered[fitness_col] = np.log(ratio)
+            print(f"  {in_pool} -> {out_pool}: {fitness_col}")
+        fitness_cols.append(fitness_col)
+
+    df_filtered['fitness_avg'] = df_filtered[fitness_cols].mean(axis=1)
+    df_filtered["mean_input_count"] = df_filtered[input_pools].mean(axis=1)
+
+    model_cfg = merge_error_model_config(
+        cli_model=error_model,
+        cli_config_path=error_model_config,
+        cli_fit_error_model=fit_error_model,
+        cli_n_bootstraps=error_model_bootstraps,
+        cli_single_rep_mode=single_rep_mode,
+        cli_report_html=report_html,
+        cli_report_html_path=report_html_path,
+        cli_random_seed=random_seed,
+        cli_stage_metrics_json=stage_metrics_json,
+        cli_attribution_scale=attribution_scale,
+        cli_shrinkage=shrinkage,
+        cli_shrinkage_prior_mean=shrinkage_prior_mean,
+        cli_shrinkage_prior_var=shrinkage_prior_var,
+    )
+
+    if model_cfg.fit_error_model:
+        print("\nFitting error model...")
+        model_impl = get_error_model(model_cfg.model_name)
+        fit_result = model_impl.fit_and_predict(
+            df=df_filtered,
+            fitness_cols=fitness_cols,
+            input_pools=input_pools,
+            output_pools=output_pools,
+            config=model_cfg,
+        )
+        for col in fit_result.variant_metrics.columns:
+            df_filtered[col] = fit_result.variant_metrics[col]
+        if "fitness_sigma" in df_filtered.columns:
+            df_filtered["fitness_std"] = df_filtered["fitness_sigma"]
+        df_filtered["error_model_name"] = fit_result.model_name
+
+        os.makedirs(output_dir, exist_ok=True)
+        params_csv = os.path.join(output_dir, "error_model_parameters.csv")
+        pd.DataFrame(
+            [{"parameter": k, "value": v} for k, v in fit_result.parameters.items()]
+        ).to_csv(params_csv, index=False, na_rep=CSV_NA_REP)
+
+        diagnostics_json = os.path.join(output_dir, "error_model_diagnostics.json")
+        with open(diagnostics_json, "w") as f:
+            json.dump(
+                {
+                    "model_name": fit_result.model_name,
+                    "status": fit_result.status,
+                    "message": fit_result.message,
+                    "diagnostics": fit_result.diagnostics,
+                    "parameter_cis": fit_result.parameter_cis,
+                },
+                f,
+                indent=2,
+            )
+
+        variant_metrics_csv = os.path.join(output_dir, "error_model_variant_metrics.csv")
+        metrics_cols = [c for c in fit_result.variant_metrics.columns if c in df_filtered.columns]
+        id_cols = [c for c in ["REFERENCE_ID", "AA_MUTATIONS"] if c in df_filtered.columns]
+        df_filtered.loc[:, id_cols + metrics_cols].to_csv(variant_metrics_csv, index=False, na_rep=CSV_NA_REP)
+
+        stage_var_cols = [c for c in metrics_cols if c.startswith("var_stage_")]
+        stage_frac_cols = [c for c in metrics_cols if c.startswith("frac_stage_")]
+        global_stage_csv = os.path.join(output_dir, "error_model_stage_contributions_global.csv")
+        variant_stage_csv = os.path.join(output_dir, "error_model_stage_contributions_variant.csv")
+        ident_json = os.path.join(output_dir, "error_model_identifiability.json")
+
+        if stage_var_cols or stage_frac_cols:
+            stage_cols = id_cols + [c for c in ["fitness_sigma", "dominant_error_stage", "stage_attribution_quality_flag"] if c in df_filtered.columns] + stage_var_cols + stage_frac_cols
+            df_filtered.loc[:, stage_cols].to_csv(variant_stage_csv, index=False, na_rep=CSV_NA_REP)
+
+            stage_global = fit_result.diagnostics.get("stage_global_summary", {})
+            if isinstance(stage_global, dict) and stage_global:
+                global_rows = []
+                for stage, vals in stage_global.items():
+                    row = {"stage": stage}
+                    if isinstance(vals, dict):
+                        row.update(vals)
+                    global_rows.append(row)
+                pd.DataFrame(global_rows).to_csv(global_stage_csv, index=False, na_rep=CSV_NA_REP)
+
+            ident = fit_result.diagnostics.get("identifiability", {})
+            with open(ident_json, "w") as f:
+                json.dump(ident if isinstance(ident, dict) else {}, f, indent=2)
+
+        summary_txt = os.path.join(output_dir, "error_model_fit_summary.txt")
+        with open(summary_txt, "w") as f:
+            f.write(f"model_name: {fit_result.model_name}\n")
+            f.write(f"status: {fit_result.status}\n")
+            f.write(f"message: {fit_result.message}\n")
+            f.write(f"n_variants: {len(df_filtered)}\n")
+            f.write(f"n_replicates: {len(fitness_cols)}\n")
+            f.write("\nparameters:\n")
+            for k, v in fit_result.parameters.items():
+                f.write(f"  {k}: {v}\n")
+
+        if model_cfg.report_html:
+            html_path = model_cfg.report_html_path or os.path.join(output_dir, "error_model_report.html")
+            report_artifacts = {
+                "error_model_parameters.csv": params_csv,
+                "error_model_diagnostics.json": diagnostics_json,
+                "error_model_variant_metrics.csv": variant_metrics_csv,
+                "error_model_fit_summary.txt": summary_txt,
+                "fitness_analysis_results.csv": os.path.join(output_dir, "fitness_analysis_results.csv"),
+            }
+            if os.path.exists(variant_stage_csv):
+                report_artifacts["error_model_stage_contributions_variant.csv"] = variant_stage_csv
+            if os.path.exists(global_stage_csv):
+                report_artifacts["error_model_stage_contributions_global.csv"] = global_stage_csv
+            if os.path.exists(ident_json):
+                report_artifacts["error_model_identifiability.json"] = ident_json
+
+            write_error_model_report_html(
+                report_path=html_path,
+                model_name=fit_result.model_name,
+                status=fit_result.status,
+                message=fit_result.message,
+                run_metadata={
+                    "input_csv": input_csv,
+                    "output_dir": output_dir,
+                    "input_pools": input_pools,
+                    "output_pools": output_pools,
+                    "min_input": min_input,
+                    "group_by_reference": group_by_reference,
+                    "n_variants": len(df_filtered),
+                    "n_replicates": len(fitness_cols),
+                    "stage_metrics_json": model_cfg.stage_metrics_json,
+                    "attribution_scale": model_cfg.attribution_scale,
+                    "shrinkage": model_cfg.shrinkage,
+                    "shrinkage_prior_mean": model_cfg.shrinkage_prior_mean,
+                    "shrinkage_prior_var": model_cfg.shrinkage_prior_var,
+                    "droplet_model_mode": model_cfg.droplet_model_mode,
+                },
+                parameters=fit_result.parameters,
+                diagnostics=fit_result.diagnostics,
+                variant_df=df_filtered,
+                artifacts=report_artifacts,
+            )
+            print(f"  Wrote HTML report: {html_path}")
+    else:
+        print("\nSkipping error model fitting (fit_error_model=False)")
+
+    print("\nParsing mutations...")
+    df_filtered['mutations_parsed'] = df_filtered['AA_MUTATIONS'].apply(parse_aa_mutations)
+    df_filtered['n_mutations'] = df_filtered['mutations_parsed'].apply(len)
+    df_filtered['mutation_tokens'] = df_filtered['AA_MUTATIONS'].apply(split_aa_mutation_tokens)
+    indel_token_counts = df_filtered['mutation_tokens'].apply(
+        lambda tokens: sum(1 for tok in tokens if token_has_indel_event(tok))
+    )
+    # Count each indel token as an event so e.g. "K38R+frameshift_81" is not
+    # treated as a Hamming-1 single substitution mutant.
+    df_filtered['hamming'] = df_filtered['n_mutations'] + indel_token_counts
+    df_filtered['levenshtein'] = df_filtered['AA_MUTATIONS'].apply(calculate_levenshtein_distance)
+    df_filtered['aa_event_distance'] = df_filtered['AA_MUTATIONS'].apply(calculate_aa_event_distance)
+    df_filtered['has_indel'] = indel_token_counts > 0
+    df_filtered['has_frameshift'] = df_filtered['AA_MUTATIONS'].apply(has_frameshift)
+
+    distance_col_map = {
+        "hamming": "hamming",
+        "levenshtein": "levenshtein",
+        "aa_event_distance": "aa_event_distance",
+    }
+    distance_label_map = {
+        "hamming": "Hamming",
+        "levenshtein": "Levenshtein",
+        "aa_event_distance": "AA Event Distance",
+    }
+    if diagnostics_distance not in distance_col_map:
+        print(f"ERROR: Unsupported diagnostics distance '{diagnostics_distance}'. Use one of: {list(distance_col_map.keys())}")
+        return None, [], None, None, has_reference_id
+    distance_col = distance_col_map[diagnostics_distance]
+    distance_label = distance_label_map[diagnostics_distance]
+
+    df_filtered['has_stop'] = df_filtered['mutations_parsed'].apply(
+        lambda muts: any(is_stop_codon(m) for muts_item in [muts] for m in muts_item)
+    )
+    df_filtered['has_proline'] = (
+        df_filtered['mutations_parsed'].apply(
+            lambda muts: any(is_proline(m) for m in muts) and not any(is_stop_codon(m) for m in muts)
+        )
+        & ~df_filtered['has_frameshift']
+        & ~df_filtered['has_indel']
+    )
+    df_filtered['other'] = ~(
+        df_filtered['has_stop']
+        | df_filtered['has_proline']
+        | df_filtered['has_frameshift']
+        | df_filtered['has_indel']
+        | (df_filtered['AA_MUTATIONS'] == 'NO_GENE')
+    )
+
+    os.makedirs(output_dir, exist_ok=True)
+    output_csv = os.path.join(output_dir, 'fitness_analysis_results.csv')
+    df_filtered.to_csv(output_csv, index=False, na_rep=CSV_NA_REP)
+    print(f"\nSaved processed data to: {output_csv}")
+
+    return df_filtered, fitness_cols, distance_col, distance_label, has_reference_id
+
+
+def _make_shrunk_replicate_columns(df: pd.DataFrame, fitness_cols: List[str]) -> List[str]:
+    """Create per-replicate shrunk columns using the existing average shrinkage delta."""
+    if "fitness_shrunk" not in df.columns:
+        return []
+    delta = df["fitness_shrunk"] - df["fitness_avg"]
+    shrunk_rep_cols: List[str] = []
+    for col in fitness_cols:
+        shrunk_col = f"{col}_shrunk"
+        df[shrunk_col] = df[col] + delta
+        shrunk_rep_cols.append(shrunk_col)
+    return shrunk_rep_cols
+
+
+def _calculate_mean_pairwise_pearson(df: pd.DataFrame, fitness_cols: List[str]) -> float:
+    """Return the mean pairwise Pearson correlation across replicate fitness columns."""
+    if len(fitness_cols) < 2:
+        return float("nan")
+    pearsons: List[float] = []
+    for i in range(len(fitness_cols)):
+        for j in range(i + 1, len(fitness_cols)):
+            valid = df[[fitness_cols[i], fitness_cols[j]]].dropna()
+            if len(valid) < 2:
+                continue
+            corr = float(np.corrcoef(valid[fitness_cols[i]], valid[fitness_cols[j]])[0, 1])
+            if np.isfinite(corr):
+                pearsons.append(corr)
+    if not pearsons:
+        return float("nan")
+    return float(np.mean(pearsons))
+
+
+def _plot_filter_scan_summary(
+    summary_df: pd.DataFrame,
+    output_path: str,
+    pearson_col: str,
+    title: str,
+) -> None:
+    """Plot scan summary with Pearson r and retained variants on dual y-axes."""
+    fig, ax1 = plt.subplots(figsize=(10, 6))
+    ax2 = ax1.twinx()
+
+    ax1.plot(summary_df["min_input"], summary_df[pearson_col], color="#1f77b4", marker="o", linewidth=2, label="Mean pairwise Pearson r")
+    ax2.plot(summary_df["min_input"], summary_df["retained_variants"], color="#d62728", marker="s", linewidth=2, label="Retained variants")
+
+    ax1.set_xlabel("min_input")
+    ax1.set_ylabel("Mean pairwise Pearson r", color="#1f77b4")
+    ax2.set_ylabel("Retained variants", color="#d62728")
+    ax1.tick_params(axis='y', labelcolor="#1f77b4")
+    ax2.tick_params(axis='y', labelcolor="#d62728")
+    ax1.set_title(title)
+    ax1.grid(True, alpha=0.3)
+
+    lines = ax1.get_lines() + ax2.get_lines()
+    labels = [line.get_label() for line in lines]
+    ax1.legend(lines, labels, loc="best")
+
+    plt.tight_layout()
+    plt.savefig(output_path)
+    plt.close()
+    print(f"Saved scan summary plot: {output_path}")
+
+
 def run_fitness_analysis(
     input_csv: str,
     output_dir: str,
@@ -284,6 +666,8 @@ def run_fitness_analysis(
     shrinkage_prior_mean: float = 0.0,
     shrinkage_prior_var: float = 1.0,
     diagnostics_distance: str = "hamming",
+    pseudocounts: float = 1e-10,
+    pseudocount: Optional[float] = None,
 ) -> bool:
     """
     Run fitness analysis on merged counts CSV.
@@ -298,281 +682,38 @@ def run_fitness_analysis(
         group_by_reference: If True, generate separate plots per reference template
     """
     try:
+        if pseudocount is not None:
+            pseudocounts = pseudocount
         print("=" * 60)
         print("FITNESS ANALYSIS")
         print("=" * 60)
         
-        # Validate input/output pairing
-        if len(input_pools) != len(output_pools):
-            print(f"ERROR: Number of input pools ({len(input_pools)}) must match output pools ({len(output_pools)})")
+        df_filtered, fitness_cols, distance_col, distance_label, has_reference_id = _prepare_fitness_dataframe(
+            input_csv=input_csv,
+            output_dir=output_dir,
+            input_pools=input_pools,
+            output_pools=output_pools,
+            min_input=min_input,
+            aa_filter=aa_filter,
+            group_by_reference=group_by_reference,
+            error_model=error_model,
+            error_model_config=error_model_config,
+            fit_error_model=fit_error_model,
+            error_model_bootstraps=error_model_bootstraps,
+            single_rep_mode=single_rep_mode,
+            report_html=report_html,
+            report_html_path=report_html_path,
+            random_seed=random_seed,
+            stage_metrics_json=stage_metrics_json,
+            attribution_scale=attribution_scale,
+            shrinkage=shrinkage,
+            shrinkage_prior_mean=shrinkage_prior_mean,
+            shrinkage_prior_var=shrinkage_prior_var,
+            diagnostics_distance=diagnostics_distance,
+            pseudocounts=pseudocounts,
+        )
+        if df_filtered is None:
             return False
-        
-        print(f"Input pools: {input_pools}")
-        print(f"Output pools: {output_pools}")
-        print(f"Min input threshold: {min_input}")
-        print(f"Group by reference: {group_by_reference}")
-        print(f"Error model: {error_model}")
-        print(f"Diagnostics distance: {diagnostics_distance}")
-
-        # Load data
-        print(f"\nLoading data from: {input_csv}")
-        df = pd.read_csv(input_csv)
-        print(f"Loaded {len(df)} rows")
-
-        # Check for REFERENCE_ID column (multi-reference mode)
-        has_reference_id = 'REFERENCE_ID' in df.columns
-        if has_reference_id:
-            unique_refs = df['REFERENCE_ID'].unique()
-            print(f"Found {len(unique_refs)} reference templates: {', '.join(sorted(unique_refs))}")
-            for ref_id in sorted(unique_refs):
-                ref_count = len(df[df['REFERENCE_ID'] == ref_id])
-                print(f"  {ref_id}: {ref_count:,} rows")
-        else:
-            if group_by_reference:
-                print("WARNING: --group_by_reference specified but REFERENCE_ID column not found in data")
-                print("         Proceeding without reference grouping")
-                group_by_reference = False
-
-        # Get all pool columns (exclude metadata columns)
-        metadata_cols = ['AA_MUTATIONS', 'CONSENSUS_IDS', 'NUC_MUTATIONS', 'REFERENCE_ID']
-        all_pool_cols = [col for col in df.columns if col not in metadata_cols]
-        
-        # Validate pool names exist
-        for pool in input_pools + output_pools:
-            if pool not in all_pool_cols:
-                print(f"ERROR: Pool '{pool}' not found in CSV. Available pools: {all_pool_cols}")
-                return False
-        
-        # Filter by min_input threshold
-        print(f"\nFiltering by min_input threshold ({min_input})...")
-        input_mask = df[input_pools].min(axis=1) >= min_input
-        df_filtered = df[input_mask].copy()
-        print(f"Kept {len(df_filtered)} rows after filtering (removed {len(df) - len(df_filtered)})")
-        
-        if len(df_filtered) == 0:
-            print("ERROR: No rows remain after filtering!")
-            return False
-        
-        # Calculate relative frequencies (column normalize)
-        print("\nCalculating relative frequencies...")
-        for pool in input_pools + output_pools:
-            total = df_filtered[pool].sum()
-            if total > 0:
-                df_filtered[f'rel_{pool}'] = df_filtered[pool] / total
-            else:
-                df_filtered[f'rel_{pool}'] = 0.0
-        
-        # Calculate log fitness ratios for each pair
-        print("\nCalculating fitness (log ratios)...")
-        fitness_cols = []
-        for i, (in_pool, out_pool) in enumerate(zip(input_pools, output_pools)):
-            rel_in = df_filtered[f'rel_{in_pool}']
-            rel_out = df_filtered[f'rel_{out_pool}']
-            # Avoid log(0) by adding small epsilon
-            epsilon = 1e-10
-            ratio = (rel_out + epsilon) / (rel_in + epsilon)
-            fitness_col = f'fitness_{i+1}'
-            df_filtered[fitness_col] = np.log(ratio)
-            fitness_cols.append(fitness_col)
-            print(f"  {in_pool} -> {out_pool}: {fitness_col}")
-        
-        # Calculate average fitness across all pairs
-        df_filtered['fitness_avg'] = df_filtered[fitness_cols].mean(axis=1)
-        
-        # Add mean input count for diagnostics and reports
-        df_filtered["mean_input_count"] = df_filtered[input_pools].mean(axis=1)
-
-        # Error model config merge (CLI + optional YAML/JSON config)
-        model_cfg = merge_error_model_config(
-            cli_model=error_model,
-            cli_config_path=error_model_config,
-            cli_fit_error_model=fit_error_model,
-            cli_n_bootstraps=error_model_bootstraps,
-            cli_single_rep_mode=single_rep_mode,
-            cli_report_html=report_html,
-            cli_report_html_path=report_html_path,
-            cli_random_seed=random_seed,
-            cli_stage_metrics_json=stage_metrics_json,
-            cli_attribution_scale=attribution_scale,
-            cli_shrinkage=shrinkage,
-            cli_shrinkage_prior_mean=shrinkage_prior_mean,
-            cli_shrinkage_prior_var=shrinkage_prior_var,
-        )
-
-        if model_cfg.fit_error_model:
-            print("\nFitting error model...")
-            model_impl = get_error_model(model_cfg.model_name)
-            fit_result = model_impl.fit_and_predict(
-                df=df_filtered,
-                fitness_cols=fitness_cols,
-                input_pools=input_pools,
-                output_pools=output_pools,
-                config=model_cfg,
-            )
-
-            for col in fit_result.variant_metrics.columns:
-                df_filtered[col] = fit_result.variant_metrics[col]
-
-            # Backward-compatible alias
-            if "fitness_sigma" in df_filtered.columns:
-                df_filtered["fitness_std"] = df_filtered["fitness_sigma"]
-            df_filtered["error_model_name"] = fit_result.model_name
-
-            # Save machine-readable model artifacts
-            os.makedirs(output_dir, exist_ok=True)
-            params_csv = os.path.join(output_dir, "error_model_parameters.csv")
-            pd.DataFrame(
-                [{"parameter": k, "value": v} for k, v in fit_result.parameters.items()]
-            ).to_csv(params_csv, index=False)
-
-            diagnostics_json = os.path.join(output_dir, "error_model_diagnostics.json")
-            with open(diagnostics_json, "w") as f:
-                json.dump(
-                    {
-                        "model_name": fit_result.model_name,
-                        "status": fit_result.status,
-                        "message": fit_result.message,
-                        "diagnostics": fit_result.diagnostics,
-                        "parameter_cis": fit_result.parameter_cis,
-                    },
-                    f,
-                    indent=2,
-                )
-
-            variant_metrics_csv = os.path.join(output_dir, "error_model_variant_metrics.csv")
-            metrics_cols = [c for c in fit_result.variant_metrics.columns if c in df_filtered.columns]
-            id_cols = [c for c in ["REFERENCE_ID", "AA_MUTATIONS"] if c in df_filtered.columns]
-            df_filtered.loc[:, id_cols + metrics_cols].to_csv(variant_metrics_csv, index=False)
-
-            # Stage-attribution artifacts
-            stage_var_cols = [c for c in metrics_cols if c.startswith("var_stage_")]
-            stage_frac_cols = [c for c in metrics_cols if c.startswith("frac_stage_")]
-            global_stage_csv = os.path.join(output_dir, "error_model_stage_contributions_global.csv")
-            variant_stage_csv = os.path.join(output_dir, "error_model_stage_contributions_variant.csv")
-            ident_json = os.path.join(output_dir, "error_model_identifiability.json")
-
-            if stage_var_cols or stage_frac_cols:
-                stage_cols = id_cols + [c for c in ["fitness_sigma", "dominant_error_stage", "stage_attribution_quality_flag"] if c in df_filtered.columns] + stage_var_cols + stage_frac_cols
-                df_filtered.loc[:, stage_cols].to_csv(variant_stage_csv, index=False)
-
-                stage_global = fit_result.diagnostics.get("stage_global_summary", {})
-                if isinstance(stage_global, dict) and stage_global:
-                    global_rows = []
-                    for stage, vals in stage_global.items():
-                        row = {"stage": stage}
-                        if isinstance(vals, dict):
-                            row.update(vals)
-                        global_rows.append(row)
-                    pd.DataFrame(global_rows).to_csv(global_stage_csv, index=False)
-
-                ident = fit_result.diagnostics.get("identifiability", {})
-                with open(ident_json, "w") as f:
-                    json.dump(ident if isinstance(ident, dict) else {}, f, indent=2)
-
-            summary_txt = os.path.join(output_dir, "error_model_fit_summary.txt")
-            with open(summary_txt, "w") as f:
-                f.write(f"model_name: {fit_result.model_name}\n")
-                f.write(f"status: {fit_result.status}\n")
-                f.write(f"message: {fit_result.message}\n")
-                f.write(f"n_variants: {len(df_filtered)}\n")
-                f.write(f"n_replicates: {len(fitness_cols)}\n")
-                f.write("\nparameters:\n")
-                for k, v in fit_result.parameters.items():
-                    f.write(f"  {k}: {v}\n")
-
-            # HTML report
-            if model_cfg.report_html:
-                html_path = model_cfg.report_html_path or os.path.join(output_dir, "error_model_report.html")
-                report_artifacts = {
-                    "error_model_parameters.csv": params_csv,
-                    "error_model_diagnostics.json": diagnostics_json,
-                    "error_model_variant_metrics.csv": variant_metrics_csv,
-                    "error_model_fit_summary.txt": summary_txt,
-                    "fitness_analysis_results.csv": os.path.join(output_dir, "fitness_analysis_results.csv"),
-                }
-                if os.path.exists(variant_stage_csv):
-                    report_artifacts["error_model_stage_contributions_variant.csv"] = variant_stage_csv
-                if os.path.exists(global_stage_csv):
-                    report_artifacts["error_model_stage_contributions_global.csv"] = global_stage_csv
-                if os.path.exists(ident_json):
-                    report_artifacts["error_model_identifiability.json"] = ident_json
-
-                write_error_model_report_html(
-                    report_path=html_path,
-                    model_name=fit_result.model_name,
-                    status=fit_result.status,
-                    message=fit_result.message,
-                    run_metadata={
-                        "input_csv": input_csv,
-                        "output_dir": output_dir,
-                        "input_pools": input_pools,
-                        "output_pools": output_pools,
-                        "min_input": min_input,
-                        "group_by_reference": group_by_reference,
-                        "n_variants": len(df_filtered),
-                        "n_replicates": len(fitness_cols),
-                        "stage_metrics_json": model_cfg.stage_metrics_json,
-                        "attribution_scale": model_cfg.attribution_scale,
-                        "shrinkage": model_cfg.shrinkage,
-                        "shrinkage_prior_mean": model_cfg.shrinkage_prior_mean,
-                        "shrinkage_prior_var": model_cfg.shrinkage_prior_var,
-                        "droplet_model_mode": model_cfg.droplet_model_mode,
-                    },
-                    parameters=fit_result.parameters,
-                    diagnostics=fit_result.diagnostics,
-                    variant_df=df_filtered,
-                    artifacts=report_artifacts,
-                )
-                print(f"  Wrote HTML report: {html_path}")
-        else:
-            print("\nSkipping error model fitting (fit_error_model=False)")
-        
-        # Parse mutations
-        print("\nParsing mutations...")
-        df_filtered['mutations_parsed'] = df_filtered['AA_MUTATIONS'].apply(parse_aa_mutations)
-        df_filtered['n_mutations'] = df_filtered['mutations_parsed'].apply(len)
-        df_filtered['hamming'] = df_filtered['n_mutations']
-        df_filtered['mutation_tokens'] = df_filtered['AA_MUTATIONS'].apply(split_aa_mutation_tokens)
-        df_filtered['levenshtein'] = df_filtered['AA_MUTATIONS'].apply(calculate_levenshtein_distance)
-        df_filtered['aa_event_distance'] = df_filtered['AA_MUTATIONS'].apply(calculate_aa_event_distance)
-
-        # Boolean flag for variants containing any true indel-like AA event.
-        df_filtered['has_indel'] = df_filtered['mutation_tokens'].apply(
-            lambda tokens: any(token_has_indel_event(tok) for tok in tokens)
-        )
-
-        distance_col_map = {
-            "hamming": "hamming",
-            "levenshtein": "levenshtein",
-            "aa_event_distance": "aa_event_distance",
-        }
-        distance_label_map = {
-            "hamming": "Hamming",
-            "levenshtein": "Levenshtein",
-            "aa_event_distance": "AA Event Distance",
-        }
-        if diagnostics_distance not in distance_col_map:
-            print(f"ERROR: Unsupported diagnostics distance '{diagnostics_distance}'. Use one of: {list(distance_col_map.keys())}")
-            return False
-        distance_col = distance_col_map[diagnostics_distance]
-        distance_label = distance_label_map[diagnostics_distance]
-
-        # Identify mutation types
-        df_filtered['has_stop'] = df_filtered['mutations_parsed'].apply(
-            lambda muts: any(is_stop_codon(m) for m in muts)
-        )
-        df_filtered['has_proline'] = df_filtered['mutations_parsed'].apply(
-            lambda muts: any(is_proline(m) for m in muts) and not any(is_stop_codon(m) for m in muts)
-        )
-        df_filtered['other'] = ~(df_filtered['has_stop'] | df_filtered['has_proline'])
-        
-        # Create output directory
-        os.makedirs(output_dir, exist_ok=True)
-        
-        # Save processed data
-        output_csv = os.path.join(output_dir, 'fitness_analysis_results.csv')
-        df_filtered.to_csv(output_csv, index=False)
-        print(f"\nSaved processed data to: {output_csv}")
         
         # Generate plots for all mutants
         print("\nGenerating plots for all mutants...")
@@ -601,12 +742,7 @@ def run_fitness_analysis(
         if len(fitness_cols) >= 2:
             plot_reproducibility(df_filtered, output_dir, fitness_cols, output_suffix="", label="unshrunk")
             if "fitness_shrunk" in df_filtered.columns:
-                delta = df_filtered["fitness_shrunk"] - df_filtered["fitness_avg"]
-                shrunk_rep_cols: List[str] = []
-                for col in fitness_cols:
-                    shrunk_col = f"{col}_shrunk"
-                    df_filtered[shrunk_col] = df_filtered[col] + delta
-                    shrunk_rep_cols.append(shrunk_col)
+                shrunk_rep_cols = _make_shrunk_replicate_columns(df_filtered, fitness_cols)
                 plot_reproducibility(df_filtered, output_dir, shrunk_rep_cols, output_suffix="_shrunk", label="shrunk")
         
         # 6. Substitution matrix heatmaps (unshrunk + optional shrunk)
@@ -653,7 +789,7 @@ def run_fitness_analysis(
 
                 # Save per-reference processed data
                 ref_csv = os.path.join(ref_output_dir, f'fitness_analysis_{ref_id}.csv')
-                ref_df.to_csv(ref_csv, index=False)
+                ref_df.to_csv(ref_csv, index=False, na_rep=CSV_NA_REP)
 
                 # Generate per-reference plots
                 try:
@@ -688,12 +824,7 @@ def run_fitness_analysis(
                     try:
                         plot_reproducibility(ref_df, ref_output_dir, fitness_cols, output_suffix="", label="unshrunk")
                         if "fitness_shrunk" in ref_df.columns:
-                            delta = ref_df["fitness_shrunk"] - ref_df["fitness_avg"]
-                            shrunk_rep_cols: List[str] = []
-                            for col in fitness_cols:
-                                shrunk_col = f"{col}_shrunk"
-                                ref_df[shrunk_col] = ref_df[col] + delta
-                                shrunk_rep_cols.append(shrunk_col)
+                            shrunk_rep_cols = _make_shrunk_replicate_columns(ref_df, fitness_cols)
                             plot_reproducibility(ref_df, ref_output_dir, shrunk_rep_cols, output_suffix="_shrunk", label="shrunk")
                     except Exception as e:
                         print(f"    Warning: reproducibility plot failed: {e}")
@@ -716,6 +847,168 @@ def run_fitness_analysis(
 
         return True
         
+    except Exception as e:
+        print(f"ERROR: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+
+def run_filter_scan(
+    input_csv: str,
+    output_dir: str,
+    input_pools: List[str],
+    output_pools: List[str],
+    error_model: str = "bootstrap",
+    shrinkage: str = "none",
+    start_counts: int = 10,
+    end_counts: int = 100,
+    iteration: int = 10,
+    error_model_config: Optional[str] = None,
+    fit_error_model: Optional[bool] = None,
+    error_model_bootstraps: Optional[int] = None,
+    single_rep_mode: str = "fallback",
+    random_seed: int = 42,
+    stage_metrics_json: Optional[str] = None,
+    attribution_scale: str = "both",
+    shrinkage_prior_mean: float = 0.0,
+    shrinkage_prior_var: float = 1.0,
+    sigma_filter: Optional[float] = None,
+    diagnostics_distance: str = "hamming",
+    pseudocounts: float = 1e-10,
+    pseudocount: Optional[float] = None,
+) -> bool:
+    """Scan min_input thresholds and summarize reproducibility versus retained variants."""
+    try:
+        if pseudocount is not None:
+            pseudocounts = pseudocount
+        print("=" * 60)
+        print("FILTER SCAN")
+        print("=" * 60)
+
+        if len(input_pools) != len(output_pools):
+            print(f"ERROR: Number of input pools ({len(input_pools)}) must match output pools ({len(output_pools)})")
+            return False
+        if iteration <= 0:
+            print("ERROR: --iteration must be a positive integer")
+            return False
+        if end_counts < start_counts:
+            print("ERROR: --end_counts must be greater than or equal to --start_counts")
+            return False
+        if sigma_filter is not None and sigma_filter < 0:
+            print("ERROR: --sigma_filter must be non-negative")
+            return False
+
+        os.makedirs(output_dir, exist_ok=True)
+        summary_rows = []
+
+        for min_input in range(start_counts, end_counts + 1, iteration):
+            iteration_dir = os.path.join(output_dir, f"min_input_{min_input}")
+            os.makedirs(iteration_dir, exist_ok=True)
+
+            print(f"\nScanning min_input={min_input}")
+            df_filtered, fitness_cols, _, _, _ = _prepare_fitness_dataframe(
+                input_csv=input_csv,
+                output_dir=iteration_dir,
+                input_pools=input_pools,
+                output_pools=output_pools,
+                min_input=min_input,
+                aa_filter=None,
+                group_by_reference=False,
+                error_model=error_model,
+                error_model_config=error_model_config,
+                fit_error_model=fit_error_model,
+                error_model_bootstraps=error_model_bootstraps,
+                single_rep_mode=single_rep_mode,
+                report_html=False,
+                report_html_path=None,
+                random_seed=random_seed,
+                stage_metrics_json=stage_metrics_json,
+                attribution_scale=attribution_scale,
+                shrinkage=shrinkage,
+                shrinkage_prior_mean=shrinkage_prior_mean,
+                shrinkage_prior_var=shrinkage_prior_var,
+                diagnostics_distance=diagnostics_distance,
+                pseudocounts=pseudocounts,
+            )
+
+            if df_filtered is None:
+                summary_rows.append(
+                    {
+                        "min_input": min_input,
+                        "retained_variants": 0,
+                        "pearson_unshrunk": float("nan"),
+                        "pearson_shrunk": float("nan"),
+                    }
+                )
+                continue
+
+            if sigma_filter is not None:
+                if "fitness_sigma" not in df_filtered.columns:
+                    print("WARNING: --sigma_filter specified but fitness_sigma is unavailable; skipping sigma filtering")
+                else:
+                    before_sigma_filter = len(df_filtered)
+                    df_filtered = df_filtered[df_filtered["fitness_sigma"] <= sigma_filter].copy()
+                    print(
+                        f"Applied sigma filter <= {sigma_filter}: kept {len(df_filtered)} rows "
+                        f"(removed {before_sigma_filter - len(df_filtered)})"
+                    )
+                    filtered_csv = os.path.join(iteration_dir, "fitness_analysis_results.csv")
+                    df_filtered.to_csv(filtered_csv, index=False, na_rep=CSV_NA_REP)
+
+            if len(df_filtered) == 0:
+                summary_rows.append(
+                    {
+                        "min_input": min_input,
+                        "retained_variants": 0,
+                        "pearson_unshrunk": float("nan"),
+                        "pearson_shrunk": float("nan"),
+                    }
+                )
+                continue
+
+            pearson_unshrunk = _calculate_mean_pairwise_pearson(df_filtered, fitness_cols)
+            plot_reproducibility(df_filtered, iteration_dir, fitness_cols, output_suffix="", label="unshrunk")
+
+            pearson_shrunk = float("nan")
+            if "fitness_shrunk" in df_filtered.columns:
+                shrunk_rep_cols = _make_shrunk_replicate_columns(df_filtered, fitness_cols)
+                pearson_shrunk = _calculate_mean_pairwise_pearson(df_filtered, shrunk_rep_cols)
+                plot_reproducibility(df_filtered, iteration_dir, shrunk_rep_cols, output_suffix="_shrunk", label="shrunk")
+
+            summary_rows.append(
+                {
+                    "min_input": min_input,
+                    "retained_variants": int(len(df_filtered)),
+                    "pearson_unshrunk": pearson_unshrunk,
+                    "pearson_shrunk": pearson_shrunk,
+                }
+            )
+
+        summary_df = pd.DataFrame(summary_rows)
+        summary_csv = os.path.join(output_dir, "filter_scan_summary.csv")
+        summary_df.to_csv(summary_csv, index=False, na_rep=CSV_NA_REP)
+        print(f"\nSaved scan summary table: {summary_csv}")
+
+        _plot_filter_scan_summary(
+            summary_df=summary_df,
+            output_path=os.path.join(output_dir, "filter_scan_unshrunk.png"),
+            pearson_col="pearson_unshrunk",
+            title="Filter scan: uncorrected fitness",
+        )
+        _plot_filter_scan_summary(
+            summary_df=summary_df,
+            output_path=os.path.join(output_dir, "filter_scan_shrunk.png"),
+            pearson_col="pearson_shrunk",
+            title="Filter scan: error-corrected fitness",
+        )
+
+        print(f"\n{'='*60}")
+        print("FILTER SCAN COMPLETE")
+        print(f"{'='*60}")
+        print(f"Results saved to: {output_dir}")
+        return True
+
     except Exception as e:
         print(f"ERROR: {e}")
         import traceback
@@ -795,46 +1088,35 @@ def plot_mutability(
         print("    WARNING: No WT found in dataset, cannot calculate relative fitness")
         return
     wt_fitness = wt_rows[fitness_col].iloc[0]
-    
-    # Filter to Hamming 1 (single mutants) and Hamming 2 (double mutants) if filtering by AA
-    if aa_filter is not None:
-        # Include singles and doubles (doubles will be included if they contain the filtered AA)
-        dist1 = df[df[distance_col] == 1].copy()
-        dist2 = df[df[distance_col] == 2].copy()
-        combined = pd.concat([dist1, dist2], ignore_index=True)
-    else:
-        # Only singles if no filter
-        combined = df[df[distance_col] == 1].copy()
-    
+    if pd.isna(wt_fitness):
+        print("    WARNING: WT fitness is undefined, skipping mutability plot")
+        return
+
+    # Single mutants only (distance 1), with or without an amino acid filter
+    combined = df[df[distance_col] == 1].copy()
+    if 'has_indel' in combined.columns:
+        combined = combined[~combined['has_indel']].copy()
+
     if len(combined) == 0:
         print("    WARNING: No mutants found, skipping mutability plot")
         return
-    
+
     # Extract position and fitness for each mutation
     positions = []
     fitnesses = []
     wt_aas = []
     mut_aas = []
-    
+
     for _, row in combined.iterrows():
         muts = row['mutations_parsed']
-        # For singles, include directly
         if len(muts) == 1:
             wt, pos, mut = muts[0]
-            # Filter by mutant amino acid (not wild-type)
-            if aa_filter is None or mut == aa_filter:
+            # Filter by mutant amino acid (not wild-type); skip undefined fitness
+            if (aa_filter is None or mut == aa_filter) and pd.notna(row[fitness_col]):
                 positions.append(pos)
                 fitnesses.append(row[fitness_col])
                 wt_aas.append(wt)
                 mut_aas.append(mut)
-        # For doubles, include if any mutation matches the filter
-        elif len(muts) == 2 and aa_filter is not None:
-            for wt, pos, mut in muts:
-                if mut == aa_filter:
-                    positions.append(pos)
-                    fitnesses.append(row[fitness_col])
-                    wt_aas.append(wt)
-                    mut_aas.append(mut)
     
     if len(positions) == 0:
         print(f"    WARNING: No mutations found for filter '{aa_filter}'")
@@ -894,30 +1176,36 @@ def plot_epistasis_single_double(
     label = "shrunk" if fitness_col == "fitness_shrunk" else "unshrunk"
     print(f"  Generating epistasis plot ({label}; single + single = double)...")
     
-    # Get all single and double mutants under selected distance metric, excluding stop codons
+    # Get all single and double mutants under selected distance metric, excluding stop codons and frameshifts
     singles = df[df[distance_col] == 1].copy()
     singles = singles[~singles['AA_MUTATIONS'].apply(aa_mutation_has_stop)].copy()
+    if 'has_frameshift' in singles.columns:
+        singles = singles[~singles['has_frameshift']].copy()
 
     doubles = df[df[distance_col] == 2].copy()
     doubles = doubles[~doubles['AA_MUTATIONS'].apply(aa_mutation_has_stop)].copy()
-    
+    if 'has_frameshift' in doubles.columns:
+        doubles = doubles[~doubles['has_frameshift']].copy()
+
     if len(singles) == 0 or len(doubles) == 0:
         print("    WARNING: Need both single and double mutants for epistasis plot")
         return
-    
+
     # Build index of single mutants by their full mutation string
     single_index = {}
     for _, row in singles.iterrows():
         aa_mut_str = row['AA_MUTATIONS']
-        if aa_mut_str != 'WT':
+        if aa_mut_str not in ('WT', 'NO_GENE') and pd.notna(row[fitness_col]):
             single_index[aa_mut_str] = row[fitness_col]
-    
+
     # For each double mutant, check if both constituent singles exist
     x_vals = []
     y_vals = []
     labels = []
-    
+
     for _, row in doubles.iterrows():
+        if pd.isna(row[fitness_col]):
+            continue
         event_labels = extract_epistasis_event_labels(row['AA_MUTATIONS'])
         if len(event_labels) != 2:
             continue
@@ -985,18 +1273,19 @@ def plot_fitness_distributions(
     
     fig, ax = plt.subplots(figsize=(10, 6))
     
-    # Plot KDEs for each category
-    if singles['has_stop'].any():
-        stops = singles[singles['has_stop']][fitness_col]
-        sns.kdeplot(stops, label='Stop Codons', ax=ax, linewidth=2)
-    
-    if singles['has_proline'].any():
-        prolines = singles[singles['has_proline']][fitness_col]
-        sns.kdeplot(prolines, label='Proline Mutations', ax=ax, linewidth=2)
-    
-    if singles['other'].any():
-        others = singles[singles['other']][fitness_col]
-        sns.kdeplot(others, label='Other Mutations', ax=ax, linewidth=2)
+    # Plot KDEs for each category. Colours are fixed so stop/proline/other keep
+    # their original colours (default cycle C0-C2); frameshifts are added as C3.
+    categories = [
+        ('has_stop', 'Stop Codons', 'C0'),
+        ('has_proline', 'Proline Mutations', 'C1'),
+        ('other', 'Other Mutations', 'C2'),
+        ('has_frameshift', 'Frameshifts', 'C3'),
+    ]
+    for col, name, color in categories:
+        if col in singles.columns and singles[col].any():
+            vals = singles.loc[singles[col], fitness_col].dropna()
+            if len(vals) > 0:
+                sns.kdeplot(vals, label=name, ax=ax, linewidth=2, color=color)
     
     ax.set_xlabel('Fitness (log ratio)')
     ax.set_ylabel('Density')
@@ -1031,7 +1320,7 @@ def plot_hamming_distributions(
     colors = plt.cm.viridis(np.linspace(0, 1, 5))
     
     for distance_value in range(1, 6):
-        dist_data = df[df[distance_col] == distance_value][fitness_col]
+        dist_data = df[df[distance_col] == distance_value][fitness_col].dropna()
         if len(dist_data) > 0:
             sns.kdeplot(dist_data, label=f'{distance_label} {distance_value} (n={len(dist_data)})', 
                        ax=ax, linewidth=2, color=colors[distance_value-1])
@@ -1098,6 +1387,10 @@ def plot_reproducibility(
     all_fitness = []
     for col in fitness_cols:
         all_fitness.extend(df[col].dropna().tolist())
+    if not all_fitness:
+        print("    WARNING: No valid fitness values for reproducibility plot")
+        plt.close(fig)
+        return
     vmin = np.percentile(all_fitness, 1)
     vmax = np.percentile(all_fitness, 99)
     
@@ -1196,10 +1489,14 @@ def plot_substitution_matrix(
     
     # Collect all (wt, mut) pairs and their fitnesses
     substitution_data = defaultdict(list)
-    
-    for _, row in df.iterrows():
+
+    # Substitution-only variants: an indel would confound substitution effects
+    sub_df = df[~df['has_indel']] if 'has_indel' in df.columns else df
+    for _, row in sub_df.iterrows():
         muts = row['mutations_parsed']
         fitness = row[fitness_col]
+        if pd.isna(fitness):
+            continue  # undefined (e.g. zero counts with --pseudocount 0)
         
         for wt, pos, mut in muts:
             # Skip if either is not a standard amino acid or stop
@@ -1290,7 +1587,7 @@ def plot_substitution_matrix(
     # Also save the matrix as CSV for further analysis
     matrix_df = pd.DataFrame(matrix, index=aa_order, columns=aa_order)
     matrix_csv = os.path.join(output_dir, f'substitution_matrix{output_suffix}.csv')
-    matrix_df.to_csv(matrix_csv)
+    matrix_df.to_csv(matrix_csv, na_rep=CSV_NA_REP)
     print(f"    Saved matrix data to: {matrix_csv}")
 
 
@@ -1366,6 +1663,10 @@ Examples:
     parser.add_argument('--diagnostics_distance', type=str, default='hamming',
                        choices=['hamming', 'levenshtein', 'aa_event_distance'],
                        help='Distance metric for diagnostics plots (default: hamming)')
+    parser.add_argument('--pseudocount', '--pseudocounts', dest='pseudocounts', type=float, default=1e-10,
+                       help='Pseudocount added to relative frequencies before the log-ratio fitness '
+                            'calculation (default: 1e-10). With 0, replicates with a zero count are '
+                            'left out of the average')
 
     args = parser.parse_args()
 
@@ -1391,6 +1692,7 @@ Examples:
         args.shrinkage_prior_mean,
         args.shrinkage_prior_var,
         args.diagnostics_distance,
+        args.pseudocounts,
     )
     
     sys.exit(0 if success else 1)

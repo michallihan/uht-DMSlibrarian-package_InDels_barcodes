@@ -34,6 +34,7 @@ from .cli import (
     get_file_size_mb
 )
 from . import ngs_count
+from .reference_manager import ReferenceManager
 from . import fitness_analysis
 
 
@@ -155,6 +156,13 @@ button.secondary, .gr-button-secondary {
 """
 
 
+def _num(value, default, cast=int):
+    """Numeric GUI field; only an empty field falls back to the default (0 is a valid value)."""
+    if value is None or value == '':
+        return default
+    return cast(value)
+
+
 def create_metrics_plot(metrics_type: str = 'pipeline'):
     """Create a real-time metrics plot."""
     fig, axes = plt.subplots(2, 1, figsize=(10, 6))
@@ -206,16 +214,17 @@ def run_pipeline_with_progress(
             probe=probe_path,
             reference=reference_path,
             output_dir=output_dir,
-            umi_len=int(umi_len) if umi_len else 52,
+            umi_len=_num(umi_len, 52),
             umi_loc=umi_loc if umi_loc else 'up',
-            min_probe_score=int(min_probe_score) if min_probe_score else 15,
+            min_probe_score=_num(min_probe_score, 15),
             fast=True,
             slow=False,
-            identity=float(identity) if identity else 0.90,
-            size_thresh=int(size_thresh) if size_thresh else 10,
-            max_reads=int(max_reads) if max_reads else 20,
-            max_seq_len=int(max_seq_len) if max_seq_len else 15000,
-            max_workers=int(max_workers) if max_workers else 4,
+            identity=_num(identity, 0.90, float),
+            size_thresh=_num(size_thresh, 10),
+            max_reads=_num(max_reads, 20),
+            max_seq_len=_num(max_seq_len, 15000),
+            max_workers=_num(max_workers, 4),
+            include_indels=True,
             report=report_file if report_file else None
         )
         
@@ -232,13 +241,13 @@ def run_pipeline_with_progress(
             base_dir = Path(output_dir)
             if base_dir.exists():
                 output_files.extend([
-                    str(f) for f in base_dir.rglob("*.fasta") if f.is_file()
+                    str(f) for f in base_dir.rglob("*.fasta") if f.is_file() and not f.name.startswith('.')
                 ])
                 output_files.extend([
-                    str(f) for f in base_dir.rglob("*.vcf") if f.is_file()
+                    str(f) for f in base_dir.rglob("*.vcf") if f.is_file() and not f.name.startswith('.')
                 ])
                 output_files.extend([
-                    str(f) for f in base_dir.rglob("*.csv") if f.is_file()
+                    str(f) for f in base_dir.rglob("*.csv") if f.is_file() and not f.name.startswith('.')
                 ])
                 if report_file and os.path.exists(report_file):
                     output_files.append(report_file)
@@ -259,6 +268,7 @@ def run_pipeline_with_progress(
 def run_ngs_with_progress(
     pools_dir, consensus_dir, variants_dir, ngs_probe_file, ngs_reference_file,
     ngs_output, ngs_umi_len, ngs_umi_loc, ngs_umi_mismatches, left_ignore, right_ignore,
+    pear_yolo=False, pear_min_overlap=None,
     progress=gr.Progress()
 ):
     """Run NGS counting with progress tracking."""
@@ -276,13 +286,16 @@ def run_ngs_with_progress(
                 consensus_dir,
                 variants_dir,
                 probe_path,
-                int(ngs_umi_len) if ngs_umi_len else 52,
+                _num(ngs_umi_len, 52),
                 ngs_umi_loc if ngs_umi_loc else 'up',
                 ngs_output,
-                reference_path,
-                int(left_ignore) if left_ignore else 22,
-                int(right_ignore) if right_ignore else 24,
-                umi_mismatches=int(ngs_umi_mismatches) if ngs_umi_mismatches is not None else 0
+                ReferenceManager(reference_path),
+                _num(left_ignore, 22),
+                _num(right_ignore, 24),
+                # Same rule as the CLI: an empty overlap means 20, or 1 with PEAR yolo
+                pear_min_overlap=_num(pear_min_overlap, 1 if pear_yolo else 20),
+                pear_yolo=bool(pear_yolo),
+                umi_mismatches=_num(ngs_umi_mismatches, 0)
             )
         
         output_text = output_capture.getvalue()
@@ -291,7 +304,7 @@ def run_ngs_with_progress(
             output_files = [ngs_output] if os.path.exists(ngs_output) else []
             output_dir = Path(ngs_output).parent
             if output_dir.exists():
-                output_files.extend([str(f) for f in output_dir.glob("*pool*.csv") if f.is_file()])
+                output_files.extend([str(f) for f in output_dir.glob("*pool*.csv") if f.is_file() and not f.name.startswith('.')])
             
             status = "NGS counting completed successfully!"
             return status, output_text, output_files, create_metrics_plot('ngs')
@@ -310,6 +323,7 @@ def run_fitness_with_progress(
     fitness_input_csv, fitness_output_dir, input_pools, output_pools,
     min_input, aa_filter, error_model, error_model_config_file, fit_error_model,
     error_model_bootstraps, single_rep_mode, report_html, report_html_path, random_seed,
+    pseudocount=None,
     progress=gr.Progress()
 ):
     """Run fitness analysis with progress tracking."""
@@ -333,7 +347,7 @@ def run_fitness_with_progress(
                 fitness_output_dir,
                 input_pool_list,
                 output_pool_list,
-                int(min_input) if min_input else 10,
+                _num(min_input, 10),
                 aa_filter if aa_filter else None,
                 False,
                 error_model if error_model else "bootstrap",
@@ -343,11 +357,12 @@ def run_fitness_with_progress(
                     else error_model_config_file
                 ) if error_model_config_file else None,
                 bool(fit_error_model),
-                int(error_model_bootstraps) if error_model_bootstraps else None,
+                _num(error_model_bootstraps, None),
                 single_rep_mode if single_rep_mode else "fallback",
                 bool(report_html),
                 report_html_path if report_html_path else None,
-                int(random_seed) if random_seed is not None else 42,
+                _num(random_seed, 42),
+                pseudocounts=_num(pseudocount, 1e-10, float),
             )
         
         output_text = output_capture.getvalue()
@@ -356,8 +371,8 @@ def run_fitness_with_progress(
             output_files = []
             output_dir = Path(fitness_output_dir)
             if output_dir.exists():
-                output_files.extend([str(f) for f in output_dir.rglob("*.csv") if f.is_file()])
-                output_files.extend([str(f) for f in output_dir.rglob("*.png") if f.is_file()])
+                output_files.extend([str(f) for f in output_dir.rglob("*.csv") if f.is_file() and not f.name.startswith('.')])
+                output_files.extend([str(f) for f in output_dir.rglob("*.png") if f.is_file() and not f.name.startswith('.')])
             
             status = "Fitness analysis completed successfully!"
             return status, output_text, output_files, create_metrics_plot('fitness')
@@ -413,7 +428,7 @@ def auto_populate_fitness_from_ngs(ngs_output_file):
     if merged_file.exists():
         try:
             df = pd.read_csv(merged_file)
-            metadata_cols = ['AA_MUTATIONS', 'CONSENSUS_IDS', 'NUC_MUTATIONS']
+            metadata_cols = ['REFERENCE_ID', 'AA_MUTATIONS', 'AA_SEQUENCE', 'CONSENSUS_IDS', 'NUC_MUTATIONS']
             pool_cols = [col for col in df.columns if col not in metadata_cols]
             
             mid = len(pool_cols) // 2
@@ -657,6 +672,21 @@ def create_interface():
                             precision=0,
                             info="Bases to ignore from end of assembled read (default: 24)"
                         )
+
+                with gr.Accordion("PEAR Read Merging", open=False):
+                    with gr.Row():
+                        ngs_pear_yolo = gr.Checkbox(
+                            label="PEAR yolo mode",
+                            value=False,
+                            info="Maximally permissive merging: disables the p-value test (-p 1.0); default overlap becomes 1 (same as --pear_yolo)"
+                        )
+                        ngs_pear_min_overlap = gr.Number(
+                            label="PEAR Min Overlap (Optional)",
+                            value=None,
+                            minimum=1,
+                            precision=0,
+                            info="Minimum read overlap for merging. Empty: 20, or 1 in yolo mode (same as --pear_min_overlap)"
+                        )
                 
                 ngs_auto_populate_btn = gr.Button("Auto-populate from Pipeline", variant="secondary")
                 ngs_run_btn = gr.Button("Run NGS Counting", variant="primary", size="lg")
@@ -691,7 +721,8 @@ def create_interface():
                         ngs_variants_dir, ngs_probe_file,
                         ngs_reference_file, ngs_output,
                         ngs_umi_len, ngs_umi_loc, ngs_umi_mismatches,
-                        ngs_left_ignore, ngs_right_ignore
+                        ngs_left_ignore, ngs_right_ignore,
+                        ngs_pear_yolo, ngs_pear_min_overlap
                     ],
                     outputs=[
                         ngs_status, ngs_progress_text,
@@ -744,6 +775,12 @@ def create_interface():
                             label="Amino Acid Filter (Optional)",
                             placeholder="S",
                             info="Filter mutability plot to specific amino acid (e.g., 'S' for serine, 'P' for proline, '*' for stop codons)"
+                        )
+                        fitness_pseudocount = gr.Number(
+                            label="Pseudocount",
+                            value=1e-10,
+                            minimum=0,
+                            info="Added to relative frequencies before the log ratio (default 1e-10). 0: replicates with a zero count are left out of the average (same as --pseudocount)"
                         )
 
                 with gr.Accordion("Error Model", open=False):
@@ -821,7 +858,8 @@ def create_interface():
                         fitness_min_input, fitness_aa_filter,
                         fitness_error_model, fitness_error_model_config, fitness_fit_error_model,
                         fitness_error_model_bootstraps, fitness_single_rep_mode,
-                        fitness_report_html, fitness_report_html_path, fitness_random_seed
+                        fitness_report_html, fitness_report_html_path, fitness_random_seed,
+                        fitness_pseudocount
                     ],
                     outputs=[
                         fitness_status, fitness_progress_text,

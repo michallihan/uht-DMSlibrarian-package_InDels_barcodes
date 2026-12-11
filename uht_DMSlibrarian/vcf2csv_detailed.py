@@ -144,57 +144,75 @@ def translate_codon(codon: str) -> str:
         return 'X'
 
 
+def _variants_to_edits(reference_seq: str, variants: List[dict]) -> List[Tuple[int, int, str]]:
+    """Convert variant dicts to sorted non-overlapping (start0, end0, replacement) reference edits."""
+    reference_seq = str(reference_seq)
+    edits: List[Tuple[int, int, str]] = []
+    for variant in variants:
+        pos = int(variant['pos'])
+        ref = variant['ref']
+        alt = variant['alt']
+        start = pos - 1
+        if start < 0 or not ref or reference_seq[start:start + len(ref)] != ref:
+            print(f"Warning: Reference mismatch at position {pos}: expected {ref}, "
+                  f"found {reference_seq[max(0, start):max(0, start) + len(ref)]}")
+            continue
+        if len(ref) == len(alt):
+            edits.append((start, start + len(ref), alt))
+        elif len(ref) > len(alt):
+            n = len(ref) - len(alt)
+            if len(alt) == 1 and ref[0] == alt[0]:
+                edits.append((pos, pos + n, ''))
+            elif len(alt) == 1 and start == 0 and ref[-1] == alt[0]:
+                edits.append((0, n, ''))
+            else:
+                edits.append((start, start + len(ref), alt))
+        else:
+            if len(ref) == 1 and alt[0] == ref[0]:
+                edits.append((pos, pos, alt[1:]))
+            elif len(ref) == 1 and start == 0 and alt[-1] == ref[0]:
+                edits.append((0, 0, alt[:-1]))
+            else:
+                edits.append((start, start + len(ref), alt))
+    return sorted(edits, key=lambda e: (e[0], e[1] - e[0]))
+
+
 def build_ref_to_consensus_map(reference_seq: str, variants: List[dict]) -> Dict[int, Optional[int]]:
     """
     Build 1-based mapping from reference DNA positions to consensus DNA positions.
     Deleted reference positions map to None.
     """
+    reference_seq = str(reference_seq)
     ref_len = len(reference_seq)
     ref_to_cons: Dict[int, Optional[int]] = {}
 
-    ref_pos = 1
-    cons_pos = 1
-    sorted_vars = sorted(variants, key=lambda v: int(v['pos']))
-
-    for v in sorted_vars:
-        pos = int(v['pos'])
-        ref_nt = v['ref']
-        alt_nt = v['alt']
-        ref_nt_len = len(ref_nt)
-        alt_nt_len = len(alt_nt)
-
-        # Copy unchanged region before this variant.
-        while ref_pos < pos and ref_pos <= ref_len:
-            ref_to_cons[ref_pos] = cons_pos
-            ref_pos += 1
-            cons_pos += 1
-
-        # Overlapping/out-of-order variants: skip remapping this record.
-        if pos < ref_pos:
+    ref_cursor = 0
+    cons_cursor = 0
+    for start0, end0, repl in _variants_to_edits(reference_seq, variants):
+        if start0 < ref_cursor:
             continue
+        while ref_cursor < start0 and ref_cursor < ref_len:
+            ref_to_cons[ref_cursor + 1] = cons_cursor + 1
+            ref_cursor += 1
+            cons_cursor += 1
 
-        shared = min(ref_nt_len, alt_nt_len)
-
-        # Positions represented on both sides.
+        ref_span = end0 - start0
+        repl_span = len(repl)
+        shared = min(ref_span, repl_span)
         for i in range(shared):
-            rp = ref_pos + i
-            if rp <= ref_len:
-                ref_to_cons[rp] = cons_pos + i
+            if start0 + i < ref_len:
+                ref_to_cons[start0 + i + 1] = cons_cursor + i + 1
+        for i in range(shared, ref_span):
+            if start0 + i < ref_len:
+                ref_to_cons[start0 + i + 1] = None
 
-        # Deleted reference positions.
-        for i in range(shared, ref_nt_len):
-            rp = ref_pos + i
-            if rp <= ref_len:
-                ref_to_cons[rp] = None
+        ref_cursor = end0
+        cons_cursor += repl_span
 
-        ref_pos += ref_nt_len
-        cons_pos += alt_nt_len
-
-    # Copy trailing unchanged region.
-    while ref_pos <= ref_len:
-        ref_to_cons[ref_pos] = cons_pos
-        ref_pos += 1
-        cons_pos += 1
+    while ref_cursor < ref_len:
+        ref_to_cons[ref_cursor + 1] = cons_cursor + 1
+        ref_cursor += 1
+        cons_cursor += 1
 
     return ref_to_cons
 
@@ -335,14 +353,16 @@ def parse_vcf_combined_streaming(vcf_file):
     Parse the combined VCF file and group variants by cluster using streaming approach.
 
     Returns:
-        Tuple of (cluster_variants dict, cluster_reference_ids dict, cluster_barcode_ids dict)
+        Tuple of (cluster_variants dict, cluster_reference_ids dict, cluster_barcode_ids dict, absent_clusters set)
         - cluster_variants: {cluster_name: [{'pos': int, 'ref': str, 'alt': str}, ...]}
         - cluster_reference_ids: {cluster_name: reference_id or None}
         - cluster_barcode_ids: {cluster_name: barcode_id or None}
+        - absent_clusters: set of cluster_names marked GENE_ABSENT=true
     """
     cluster_variants = defaultdict(list)
     cluster_reference_ids = {}  # cluster_name -> reference_id
     cluster_barcode_ids = {}   # cluster_name -> barcode_id
+    absent_clusters = set()    # consensuses that do not contain the gene
 
     # First pass: count total lines for progress bar
     print("Counting variants for progress bar...")
@@ -373,11 +393,12 @@ def parse_vcf_combined_streaming(vcf_file):
             alt = parts[4]
             info = parts[7]
 
-            # Extract cluster name, reference ID, barcode ID, and WT flag from INFO field
+            # Extract cluster name, reference ID, barcode ID, WT and GENE_ABSENT flags from INFO field
             cluster_name = None
             reference_id = None
             barcode_id = None
             is_wt = False
+            is_absent = False
             for info_item in info.split(';'):
                 if info_item.startswith('CLUSTER='):
                     cluster_name = info_item.split('=')[1]
@@ -387,11 +408,14 @@ def parse_vcf_combined_streaming(vcf_file):
                     barcode_id = info_item.split('=')[1]
                 elif info_item == 'WT=true':
                     is_wt = True
+                elif info_item == 'GENE_ABSENT=true':
+                    is_absent = True
 
             if cluster_name:
-                # Handle WT marker entries (position 0, no actual variants)
-                if is_wt and pos == 0:
-                    # Register WT cluster with empty variant list
+                # Handle WT / gene-absent marker entries (position 0, no actual variants)
+                if (is_wt or is_absent) and pos == 0:
+                    if is_absent:
+                        absent_clusters.add(cluster_name)
                     if cluster_name not in cluster_variants:
                         cluster_variants[cluster_name] = []
                     if reference_id:
@@ -405,7 +429,6 @@ def parse_vcf_combined_streaming(vcf_file):
                         'ref': ref,
                         'alt': alt
                     })
-                    # Store reference ID for this cluster (should be same for all variants in cluster)
                     if reference_id and cluster_name not in cluster_reference_ids:
                         cluster_reference_ids[cluster_name] = reference_id
                     if barcode_id and cluster_name not in cluster_barcode_ids:
@@ -433,7 +456,6 @@ def parse_vcf_combined_streaming(vcf_file):
                 else:
                     eta_str = "unknown"
 
-                # Format elapsed time
                 if elapsed_time >= 3600:
                     elapsed_str = f"{elapsed_time/3600:.1f}h"
                 elif elapsed_time >= 60:
@@ -441,7 +463,6 @@ def parse_vcf_combined_streaming(vcf_file):
                 else:
                     elapsed_str = f"{elapsed_time:.0f}s"
 
-                # Progress bar
                 bar_length = 50
                 filled_length = int(bar_length * processed // total_lines)
                 bar = '█' * filled_length + '-' * (bar_length - filled_length)
@@ -453,11 +474,13 @@ def parse_vcf_combined_streaming(vcf_file):
 
                 print(progress_line, end='', flush=True)
 
-    # Count WT clusters (those with empty variant list)
-    wt_count = sum(1 for variants in cluster_variants.values() if len(variants) == 0)
-    mutant_count = len(cluster_variants) - wt_count
+    # Count WT and gene-absent clusters
+    wt_count = sum(1 for name, variants in cluster_variants.items()
+                   if len(variants) == 0 and name not in absent_clusters)
+    mutant_count = len(cluster_variants) - wt_count - len(absent_clusters)
 
-    print(f"\nParsed {len(cluster_variants):,} clusters ({mutant_count:,} with variants, {wt_count:,} WT)")
+    print(f"\nParsed {len(cluster_variants):,} clusters ({mutant_count:,} with variants, {wt_count:,} WT, "
+          f"{len(absent_clusters):,} gene-absent)")
 
     # Report reference distribution if multi-reference
     unique_refs = set(cluster_reference_ids.values())
@@ -469,37 +492,39 @@ def parse_vcf_combined_streaming(vcf_file):
         for ref_id, count in sorted(ref_counts.items()):
             print(f"  {ref_id}: {count:,} clusters")
 
-    return cluster_variants, cluster_reference_ids, cluster_barcode_ids
+    return cluster_variants, cluster_reference_ids, cluster_barcode_ids, absent_clusters
+
 
 def apply_variants_to_reference(reference_seq, variants):
-    """Apply variants to reference sequence to create consensus."""
-    # Convert reference to list for easy modification
-    consensus = list(str(reference_seq))
-    
-    # Sort variants by position (descending) to avoid position shifts
-    sorted_variants = sorted(variants, key=lambda x: x['pos'], reverse=True)
-    
-    for variant in sorted_variants:
-        pos = variant['pos'] - 1  # Convert to 0-based indexing
-        ref = variant['ref']
-        alt = variant['alt']
-        
-        # Check if position is valid
-        if pos < 0 or pos >= len(consensus):
+    """Apply SNVs and anchored VCF indels to the reference left-to-right to rebuild the gene."""
+    reference_seq = str(reference_seq)
+    out = []
+    cursor = 0
+    for start0, end0, repl in _variants_to_edits(reference_seq, variants):
+        if start0 < cursor:
             continue
-        
-        ref_len = len(ref)
-        if ref_len == 0:
-            continue
+        out.append(reference_seq[cursor:start0])
+        out.append(repl)
+        cursor = end0
+    out.append(reference_seq[cursor:])
+    return ''.join(out)
 
-        # Check if reference segment matches expected allele
-        current_ref = ''.join(consensus[pos:pos + ref_len])
-        if current_ref == ref:
-            consensus[pos:pos + ref_len] = list(alt)
-        else:
-            print(f"Warning: Reference mismatch at position {pos+1}: expected {ref}, found {current_ref}")
-    
-    return ''.join(consensus)
+
+def _premature_stop(consensus_protein: str, reference_protein: str, net_length_change: int) -> Optional[int]:
+    """Position (1-based) of a stop codon before the expected one, else None.
+
+    The expected stop is the reference stop, moved by in-frame indels; for
+    frameshifts any stop before the reference stop position counts.
+    """
+    expected = reference_protein.find('*')
+    if expected == -1:
+        expected = len(reference_protein)
+    if net_length_change % 3 == 0:
+        expected += net_length_change // 3
+    first = consensus_protein.find('*')
+    if first != -1 and first < expected:
+        return first + 1
+    return None
 
 def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
                         generate_demultiplexed: bool = True):
@@ -554,7 +579,7 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
             print(f"Error: No sequences found in reference file {reference_fasta}")
             return False
 
-        reference_seq = str(reference_records[0].seq)
+        reference_seq = str(reference_records[0].seq).upper()
         default_ref_id = reference_records[0].id
 
         ref_sequences = {default_ref_id: reference_seq}
@@ -569,8 +594,10 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
         for warning in warnings:
             print(f"  {warning}")
 
+    os.makedirs(os.path.dirname(os.path.abspath(output_csv)), exist_ok=True)
+
     # Parse VCF and group variants by cluster using streaming
-    cluster_variants, cluster_reference_ids, cluster_barcode_ids = parse_vcf_combined_streaming(vcf_file)
+    cluster_variants, cluster_reference_ids, cluster_barcode_ids, absent_clusters = parse_vcf_combined_streaming(vcf_file)
 
     # Process clusters with progress bar
     total_clusters = len(cluster_variants)
@@ -599,11 +626,35 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
 
             # Check if reference exists
             if cluster_ref_id not in ref_sequences:
-                clusters_with_unknown_ref.append((cluster_name, cluster_ref_id))
+                if cluster_name not in absent_clusters:
+                    clusters_with_unknown_ref.append((cluster_name, cluster_ref_id))
                 cluster_ref_id = default_ref_id  # Fall back to default
 
             reference_seq = ref_sequences.get(cluster_ref_id, ref_sequences[default_ref_id])
             reference_protein = ref_proteins.get(cluster_ref_id, ref_proteins[default_ref_id])
+
+            if cluster_name in absent_clusters:
+                writer.writerow({
+                    'name': cluster_name,
+                    'reference_id': cluster_ref_id,
+                    'barcode_id': cluster_barcode_id,
+                    'reference_length': len(reference_protein),
+                    'consensus_protein': '',
+                    'mutations': 'NO_GENE',
+                    'mutation_count': 0,
+                    'dna_mutations': '',
+                    'dna_variant_count': 0,
+                    'synonymous_count': 0,
+                    'hamming_distance': '',
+                    'event_distance': '',
+                    'premature_stop': '',
+                    'stop_position': '',
+                    'indelsyn': '',
+                    'indel_frameshifting': '',
+                    'consensus_dna': '',
+                })
+                processed += 1
+                continue
 
             # Apply variants to reference
             consensus_dna = apply_variants_to_reference(reference_seq, variants)
@@ -613,7 +664,9 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
             ref_to_cons_map = build_ref_to_consensus_map(reference_seq, variants)
 
             # Format mutations in amino acid notation and track DNA mutations
-            mutations_aa = []
+            aa_tokens: List[Tuple[int, str]] = []
+            seen_aa = set()
+            snv_codons_seen = set()
             mutations_dna = []
             synonymous_count = 0
             event_distance = 0
@@ -640,44 +693,60 @@ def vcf_to_csv_detailed(vcf_file, reference_fasta_or_manager, output_csv,
                         alt_single_dna = apply_variants_to_reference(reference_seq, [variant])
                         alt_single_protein = translate_dna_to_protein(alt_single_dna)
                         aa_label = format_inframe_indel_amino_acid(reference_protein, alt_single_protein)
-                        mutations_aa.append(aa_label if aa_label else f"indel_{pos_aa}")
+                        label = aa_label if aa_label else f"indel_{pos_aa}"
+                        if label not in seen_aa:
+                            aa_tokens.append((pos_aa, label))
+                            seen_aa.add(label)
                         event_distance += _inframe_event_points(reference_protein, alt_single_protein)
                     else:
                         # Do not use in-frame indel notation for frameshifts.
-                        mutations_aa.append(f"frameshift_{pos_aa}")
+                        label = f"frameshift_{pos_aa}"
+                        if label not in seen_aa:
+                            aa_tokens.append((pos_aa, label))
+                            seen_aa.add(label)
                         event_distance += 1
                     continue
                 mutations_dna.append(f"{ref_nt}{pos_dna}{alt_nt}")
 
+                # Evaluate multi-SNV codons once per reference AA position
+                if pos_aa in snv_codons_seen:
+                    continue
+                snv_codons_seen.add(pos_aa)
+
                 # Compare reference codon to mapped consensus codon at this reference AA position.
                 ref_codon = get_codon_at_position(reference_seq, pos_aa)
                 alt_codon = get_consensus_codon_for_reference_aa(consensus_dna, ref_to_cons_map, pos_aa)
+                if not ref_codon or not alt_codon or ref_codon == "XXX":
+                    continue
                 ref_aa = translate_codon(ref_codon)
                 alt_aa = translate_codon(alt_codon)
 
                 if ref_aa != alt_aa:
                     mutation_str = format_mutation_amino_acid(ref_aa, pos_aa, alt_aa)
-                    mutations_aa.append(mutation_str)
+                    if mutation_str not in seen_aa:
+                        aa_tokens.append((pos_aa, mutation_str))
+                        seen_aa.add(mutation_str)
                     event_distance += 1
                 else:
-                    # DNA change but same AA = synonymous
+                    # Codon SNV(s) with same AA = synonymous
                     synonymous_count += 1
+
+            mutations_aa = [tok for _, tok in sorted(aa_tokens, key=lambda x: x[0])]
 
             # Calculate metrics
             hamming_dist = calculate_hamming_distance(reference_protein, consensus_protein)
-            premature_stop = "yes" if has_premature_stop(consensus_protein) else "no"
-            indelsyn = "yes" if has_indels(consensus_dna, str(reference_seq)) else "no"
+            stop_pos_val = _premature_stop(
+                consensus_protein,
+                reference_protein,
+                len(consensus_dna) - len(reference_seq),
+            )
+            premature_stop = "yes" if stop_pos_val is not None else "no"
+            stop_position = stop_pos_val if stop_pos_val is not None else ""
+            indelsyn = "yes" if (has_indel or has_indels(consensus_dna, str(reference_seq))) else "no"
             if has_indel:
                 indel_frameshifting = "yes" if has_frameshifting_indel else "no"
             else:
                 indel_frameshifting = "no_indel"
-
-            # Detect premature stop position
-            stop_pos = consensus_protein.find('*')
-            if stop_pos != -1 and stop_pos < len(consensus_protein) - 1:
-                stop_position = stop_pos + 1  # 1-based
-            else:
-                stop_position = ""
 
             # Write to CSV immediately (streaming)
             writer.writerow({
@@ -801,13 +870,15 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
             print(f"Error: No sequences found in reference file {reference_fasta}")
             return False
 
-        reference_seq = str(reference_records[0].seq)
+        reference_seq = str(reference_records[0].seq).upper()
         default_ref_id = reference_records[0].id
         ref_sequences = {default_ref_id: reference_seq}
         ref_proteins = {default_ref_id: translate_dna_to_protein(reference_seq)}
 
+    os.makedirs(os.path.dirname(os.path.abspath(output_csv)), exist_ok=True)
+
     # Parse VCF - reuse the streaming parser
-    cluster_variants, cluster_reference_ids, cluster_barcode_ids = parse_vcf_combined_streaming(vcf_file)
+    cluster_variants, cluster_reference_ids, cluster_barcode_ids, absent_clusters = parse_vcf_combined_streaming(vcf_file)
 
     total_clusters = len(cluster_variants)
     print(f"\nGenerating demultiplexed mutation table...")
@@ -826,12 +897,37 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
 
         total_mutations = 0
         wt_clusters = 0
+        absent_count = 0
 
         for cluster_name, variants in cluster_variants.items():
             cluster_ref_id = cluster_reference_ids.get(cluster_name, default_ref_id)
             cluster_barcode_id = cluster_barcode_ids.get(cluster_name, '')
             reference_seq = ref_sequences.get(cluster_ref_id, ref_sequences[default_ref_id])
             reference_protein = ref_proteins.get(cluster_ref_id, ref_proteins[default_ref_id])
+
+            if cluster_name in absent_clusters:
+                absent_count += 1
+                writer.writerow({
+                    'cluster_name': cluster_name,
+                    'reference_id': cluster_ref_id,
+                    'barcode_id': cluster_barcode_id,
+                    'reference_length': len(reference_protein),
+                    'aa_position': '',
+                    'ref_aa': '',
+                    'alt_aa': '',
+                    'mutation': 'NO_GENE',
+                    'dna_position': '',
+                    'ref_nt': '',
+                    'alt_nt': '',
+                    'dna_mutation': '',
+                    'codon_position': '',
+                    'ref_codon': '',
+                    'alt_codon': '',
+                    'mutation_type': 'NO_GENE',
+                    'is_synonymous': '',
+                    'indel_frameshifting': ''
+                })
+                continue
 
             if not variants:
                 # WT cluster - write a single row indicating no mutations
@@ -862,6 +958,12 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
             consensus_dna = apply_variants_to_reference(reference_seq, variants)
             consensus_protein = translate_dna_to_protein(consensus_dna)
             ref_to_cons_map = build_ref_to_consensus_map(reference_seq, variants)
+
+            # Group SNVs by codon so multi-SNV codons report combined DNA mutations
+            snvs_by_codon = defaultdict(list)
+            for v in variants:
+                if not _variant_is_complex_indel(v['ref'], v['alt']):
+                    snvs_by_codon[get_amino_acid_position(v['pos'])].append(v)
 
             # Track which AA positions we've already written (to handle multiple DNA changes in same codon)
             aa_positions_written = set()
@@ -912,6 +1014,8 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                 # Get codons at this reference AA position (mapped to consensus coordinates).
                 ref_codon = get_codon_at_position(reference_seq, pos_aa)
                 alt_codon = get_consensus_codon_for_reference_aa(consensus_dna, ref_to_cons_map, pos_aa)
+                if not ref_codon or not alt_codon or ref_codon == "XXX":
+                    continue
 
                 # Get amino acids
                 ref_aa = translate_codon(ref_codon)
@@ -935,7 +1039,12 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
                     aa_positions_written.add(pos_aa)
 
                 mutation_str = f"{ref_aa}{pos_aa}{alt_aa}" if not is_synonymous else 'synonymous'
-                dna_mutation_str = f"{ref_nt}{pos_dna}{alt_nt}"
+                if is_synonymous:
+                    dna_mutation_str = f"{ref_nt}{pos_dna}{alt_nt}"
+                else:
+                    dna_mutation_str = '+'.join(
+                        f"{sv['ref']}{sv['pos']}{sv['alt']}" for sv in snvs_by_codon[pos_aa]
+                    )
 
                 writer.writerow({
                     'cluster_name': cluster_name,
@@ -962,6 +1071,8 @@ def vcf_to_csv_demultiplexed(vcf_file, reference_fasta_or_manager, output_csv):
     print(f"Generated demultiplexed CSV: {output_csv}")
     print(f"  Total mutation rows: {total_mutations:,}")
     print(f"  WT clusters: {wt_clusters:,}")
+    if absent_count:
+        print(f"  Gene-absent clusters: {absent_count:,}")
     return True
 
 
